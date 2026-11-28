@@ -211,6 +211,7 @@ final class Client: ObservableObject {
                 body = d["name"] as? String ?? "Tool"
                 if let args = d["args"], JSONSerialization.isValidJSONObject(args),
                    let data = try? JSONSerialization.data(withJSONObject:args,options:[.prettyPrinted,.sortedKeys]), let text = String(data:data,encoding:.utf8) {body += "\n" + text}
+                body = d["displayText"] as? String ?? body
             }
             let media = d["media"] as? [String] ?? []
             let explicitID = (d["runId"] as? String).map {"run-" + $0}
@@ -420,18 +421,13 @@ struct Composer: NSViewRepresentable {
         if text.string != client.composer {text.string = client.composer;text.setSelectedRange(NSRange(location:(text.string as NSString).length,length:0))}
     }
 }
-func shellToolTitle(_ text:String)->Bool {
-    let name = (text.components(separatedBy:"\n").first ?? "").replacingOccurrences(of:"⚙ ",with:"").trimmingCharacters(in:.whitespaces).lowercased()
-    return ["bash","exec","exec_command","gateway_exec","shell"].contains(where:{name == $0 || name.hasSuffix("."+$0) || name.hasSuffix("__"+$0)})
-}
 struct ToolDisclosure:View {
     let text:String
     let verbose:Bool
-    var isShell:Bool {shellToolTitle(text)}
     @State var expanded:Bool
     init(text:String,verbose:Bool = false) {
         self.text = text;self.verbose = verbose
-        _expanded = State(initialValue:verbose && shellToolTitle(text))
+        _expanded = State(initialValue:verbose)
     }
     var body:some View {
         DisclosureGroup(text.components(separatedBy:"\n").first ?? "Tool",isExpanded:$expanded) {
@@ -666,19 +662,21 @@ func messageTimestamp(_ timestamp:Double,now:Date = Date(),calendar:Calendar = .
     formatter.dateFormat = calendar.isDate(date,inSameDayAs:now) ? "HH:mm" : "yyyy-MM-dd HH:mm"
     return formatter.string(from:date)
 }
-func userBubbleWidth(_ text:String)->CGFloat {
+func userBubbleWidth(_ text:String,availableWidth:CGFloat = .infinity)->CGFloat {
     let plain = String(inline(text.isEmpty ? "Attachment" : text).characters)
     let font = NSFont.systemFont(ofSize:14,weight:.medium)
     let width = plain.components(separatedBy:"\n").map {($0 as NSString).size(withAttributes:[.font:font]).width}.max() ?? 0
-    return min(560,max(160,ceil(width)+40))
+    // Reserve the opposite gutter, avatar and HStack spacing.
+    return min(max(0,availableWidth-134),max(160,ceil(width)+40))
 }
 struct MessageBubble: View {
     @ObservedObject var client:Client
     let message:ChatMessage
     var streaming = false
+    var availableWidth:CGFloat = 600
     var isUser:Bool {message.role == "user"}
     var body:some View {
-        HStack(alignment:.bottom,spacing:10) {
+        HStack(alignment:.top,spacing:10) {
             if isUser {Spacer(minLength:80)} else {Avatar(image:client.agentAvatar,user:false)}
             VStack(alignment:.leading,spacing:7) {
                 HStack(spacing:6) {
@@ -699,13 +697,13 @@ struct MessageBubble: View {
                 }
             }
             .padding(.horizontal,16).padding(.vertical,12)
-            .frame(width:isUser ? userBubbleWidth(message.text) : nil,alignment:.leading)
-            .frame(maxWidth:isUser ? nil : 760,alignment:.leading)
+            .frame(width:isUser ? userBubbleWidth(message.text,availableWidth:availableWidth) : nil,alignment:.leading)
+            .frame(maxWidth:isUser ? nil : .infinity,alignment:.leading)
             .background(isUser ? Color.accentColor.opacity(0.13) : Color(nsColor:.controlBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius:18))
             .overlay(RoundedRectangle(cornerRadius:18).strokeBorder(Color.primary.opacity(0.04)))
             .contextMenu {Button("Copy message") {copyText(message.text)}}
-            if isUser {Avatar(image:client.userAvatar,user:true)} else {Spacer(minLength:80)}
+            if isUser {Avatar(image:client.userAvatar,user:true)} else {Spacer(minLength:0).frame(width:40)}
         }.frame(maxWidth:.infinity)
     }
 }
@@ -979,14 +977,22 @@ struct ChatStatus:View {
     var body:some View {
         VStack(alignment:.leading,spacing:7) {
             HStack(spacing:10) {
-                Label(client.model,systemImage:"cpu").font(.system(size:13,weight:.semibold)).lineLimit(1).help(client.model)
+                Button {client.openChoice("model")} label: {
+                    Label(client.model,systemImage:"cpu").font(.system(size:13,weight:.semibold)).lineLimit(1).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Choose model · F2").accessibilityLabel("Choose model: "+client.model)
                 Spacer(minLength:8)
                 Label(client.context,systemImage:"text.alignleft").font(.system(size:12)).monospacedDigit().foregroundStyle(.secondary)
             }
             HStack(spacing:6) {
-                StatusBadge(label:"think",value:client.thinking)
-                StatusBadge(label:"reas",value:client.reasoning)
-                StatusBadge(label:"",value:client.verbose ? "verb" : "noverb")
+                Button {client.openChoice("thinking")} label: {
+                    StatusBadge(label:"think",value:client.thinking).contentShape(Capsule())
+                }.buttonStyle(.plain).help("Choose thinking level · F3").accessibilityLabel("Thinking: "+client.thinking)
+                Button {client.send(["action":"cycleReasoning"])} label: {
+                    StatusBadge(label:"reas",value:client.reasoning).contentShape(Capsule())
+                }.buttonStyle(.plain).help("Cycle reasoning · F4").accessibilityLabel("Reasoning: "+client.reasoning)
+                Button {client.toggleVerbose()} label: {
+                    StatusBadge(label:"",value:client.verbose ? "verb" : "noverb").contentShape(Capsule())
+                }.buttonStyle(.plain).help("Toggle verbose · F5").accessibilityLabel(client.verbose ? "Verbose on" : "Verbose off")
                 Spacer(minLength:8)
                 Text(client.quota).font(.system(size:12)).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
@@ -1097,11 +1103,12 @@ struct MainView: View {
             }.padding(.horizontal,22).padding(.vertical,14)
             Divider()
             VSplitView {
+            GeometryReader { viewport in
             ScrollViewReader {proxy in
                 ScrollView {
                     VStack(alignment:.leading,spacing:18) {
                         ForEach(client.displayMessages.filter {find.isEmpty || $0.text.localizedCaseInsensitiveContains(find)}) {message in
-                            MessageBubble(client:client,message:message,streaming:message.streaming)
+                            MessageBubble(client:client,message:message,streaming:message.streaming,availableWidth:max(0,viewport.size.width-48))
                         }
                         Color.clear.frame(height:1).id("bottom")
                     }.padding(24).background(ScrollObserver(reading:{follow = false},reachedBottom:{follow = true;unread = false},bottomChanged:{atBottom = $0},keyboardBlocked:{client.showingEmoji || client.choiceKind != nil},followsBottom:{follow}))
@@ -1119,6 +1126,7 @@ struct MainView: View {
                             .buttonStyle(.borderedProminent).clipShape(Capsule()).padding(18).transition(.identity)
                     }
                 }
+            }
             }.frame(minHeight:160)
             VStack(alignment:.leading,spacing:9) {
                 ChatStatus(client:client)
@@ -1458,9 +1466,25 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
         let needed = (sample as NSString).size(withAttributes:[.font:NSFont.systemFont(ofSize:14)]).width
         results["userBubbleFitsNaturalText"] = userBubbleWidth(sample)-32 >= needed
         results["emojiAtCursor"] = attachmentClient.composer == "a🙂b" && !attachmentClient.showingEmoji
+        // Exercise real SwiftUI text wrapping at window widths, not just constants.
+        func bubbleHeight(role:String,width:CGFloat)->CGFloat {
+            let text = String(repeating:"A long command or response should use the available window width. ",count:24)
+            let message = ChatMessage(id:"width-test",role:role,text:role == "tool" ? "bash\n"+text : text,timestamp:nil,autoExpand:true)
+            let host = NSHostingView(rootView:MessageBubble(client:attachmentClient,message:message,availableWidth:width).frame(width:width).fixedSize(horizontal:false,vertical:true))
+            host.setFrameSize(NSSize(width:width,height:2000))
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize.height
+        }
+        for role in ["assistant","tool","user"] {
+            let narrow = bubbleHeight(role:role,width:850)
+            let wide = bubbleHeight(role:role,width:1850)
+            results["responsiveWidth_"+role] = narrow > wide + 30 && wide > 0
+        }
+        results["shortUserBubbleStaysCompact"] = userBubbleWidth("Hi",availableWidth:1850) == userBubbleWidth("Hi",availableWidth:850)
+        results["userBubbleRespectsNarrowViewport"] = userBubbleWidth(String(repeating:"long ",count:300),availableWidth:500) <= 366
         results["verboseExpansionDefaultOff"] = !ToolDisclosure(text:"bash\ncommand").expanded
         results["verboseExpandsBash"] = ToolDisclosure(text:"bash\ncommand",verbose:true).expanded
-        results["verboseLeavesOtherToolsCollapsed"] = !ToolDisclosure(text:"read\nfile",verbose:true).expanded
+        results["verboseExpandsOtherTools"] = ToolDisclosure(text:"web_search\nquery",verbose:true).expanded
         let streamClient = Client()
         let streamText = "This answer stays in the same bubble."
         streamClient.apply(["type":"state","selected":"stream","messages":[],"live":" \n ","liveRunId":"run-test"])

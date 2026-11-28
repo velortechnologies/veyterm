@@ -7,13 +7,26 @@ use std::{
 };
 use veyterm::{gateway, incoming, journal, shared::*};
 fn snapshot(app: &App) -> Value {
+    let messages: Vec<_> = app
+        .snapshot
+        .borrow()
+        .iter()
+        .cloned()
+        .map(|mut record| {
+            if record["type"] == "tool_call" {
+                let label = tool_call_label(&record["data"]);
+                record["data"]["displayText"] = json!(label);
+            }
+            record
+        })
+        .collect();
     let session = app.selected.and_then(|i| app.sessions.get(i));
     json!({"type":"state","verbose":app.verbose,"connection":app.connection,"notice":app.notice,"working":app.working,
  "sessions":app.sessions.iter().map(|s|json!({"key":s.key,"name":s.name,"model":s.model})).collect::<Vec<_>>(),
  "selected":session.map(|s|&s.key),"model":session.map(|s|&s.model),
  "thinking":session.map(|s|&s.thinking),"reasoning":session.map(|s|&s.reasoning),
  "context":session.map(|s|context_label(s,&app.models)),"quota":app.quota(session.map(|s|s.provider.as_str())),
- "text":app.chat,"live":app.live,"liveRunId":app.live_run,"input":app.input,"messages":app.snapshot.borrow().clone(),
+ "text":app.chat,"live":app.live,"liveRunId":app.live_run,"input":app.input,"messages":messages,
  "models":app.models,"commands":app.catalog,
  "modelOptions":app.modal_options("model"),"thinkingOptions":app.modal_options("thinkingLevel"),
  "newMedia":app.incoming.iter().map(|f| &f.url).collect::<Vec<_>>(),
@@ -403,5 +416,26 @@ mod wire_delta_tests {
                 "sessionKey":"s","runId":"r","state":"delta","deltaText":delta}})));
             assert_eq!(snapshot(&app)["live"], expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_projection_tests {
+    use super::*;
+    #[test]
+    fn projects_mcp_method_without_parameters_and_preserves_arrival_flag() {
+        let (tx, _) = mpsc::channel();
+        let app = App::new("test".into(), tx);
+        app.snapshot
+            .borrow_mut()
+            .push(json!({"type":"tool_call","data":{
+                "name":"mcp__tb_primary__read","args":{"path":"private"},"autoExpand":true
+            }}));
+        let state = snapshot(&app);
+        assert_eq!(
+            state["messages"][0]["data"]["displayText"],
+            "mcp__tb_primary__read"
+        );
+        assert_eq!(state["messages"][0]["data"]["autoExpand"], true);
     }
 }

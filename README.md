@@ -101,7 +101,11 @@ with the terminal client. It contains no web frontend. See
 
 ### Local command verbosity
 
-Shell/bash calls are collapsed by default. Press **F5** to toggle local
-`noverb` / `verb`, or pass `--verbose` to start with shell commands expanded.
+Tool calls are collapsed by default. Press **F5** to toggle local
+`noverb` / `verb`, or pass `--verbose` to start with tool calls expanded.
 This works in both CLI and the native macOS frontend, preserves full logs,
 and does not change the Gateway session verbosity.
+
+In the GUI, verbosity applies only to newly arriving tool blocks; existing
+blocks keep their expansion state. MCP calls show only the qualified method
+name, never their parameters, in either display mode. Full journal data is retained.

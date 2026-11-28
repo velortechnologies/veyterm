@@ -819,7 +819,7 @@ impl App {
 #[derive(clap::Parser)]
 #[command(version, about = "OpenClaw terminal client")]
 pub struct Cli {
-    /// Automatically expand shell commands (local display only)
+    /// Automatically expand tool calls (local display only; MCP methods omit arguments)
     #[arg(long)]
     pub verbose: bool,
     /// Gateway host:port or wss:// URL
@@ -1285,10 +1285,28 @@ pub fn resolve_startup_session(rows: &[Value], target: &str) -> Result<String, S
         )),
     }
 }
+/// MCP names use mcp__server__method or server.method. Built-in namespaces
+/// also use dots, but their arguments should remain visible.
+pub fn mcp_tool(name: &str) -> bool {
+    name.starts_with("mcp__")
+        || name.starts_with("mcp.")
+        || (name.contains('.')
+            && ![
+                "functions.",
+                "openclaw.",
+                "web.",
+                "clock.",
+                "image_gen.",
+                "browser.",
+                "collaboration.",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix)))
+}
 pub fn tool_call_label(data: &Value) -> String {
     let name = data["name"].as_str().unwrap_or("tool");
     let args = &data["args"];
-    if args.is_null() {
+    if args.is_null() || mcp_tool(name) {
         return name.to_owned();
     }
     let formatted = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
@@ -1428,23 +1446,13 @@ mod attachment_display_tests {
     }
 }
 
-pub fn shell_tool(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["bash", "exec", "exec_command", "gateway_exec", "shell"]
-        .iter()
-        .any(|key| {
-            name == *key
-                || name.ends_with(&format!(".{key}"))
-                || name.ends_with(&format!("__{key}"))
-        })
-}
 impl App {
     pub fn display_chat(&self) -> String {
         let mut text = self.chat.clone();
         if !self.verbose {
             for record in self.observed_tools.borrow().iter() {
                 let data = &record["data"];
-                if let Some(name) = data["name"].as_str().filter(|name| shell_tool(name)) {
+                if let Some(name) = data["name"].as_str().filter(|name| !mcp_tool(name)) {
                     text = text.replace(
                         &format!("⚙ {}", tool_call_label(data)),
                         &format!("⚙ {name} ›"),
@@ -1462,7 +1470,7 @@ mod verbose_display_tests {
     use clap::Parser;
     use serde_json::json;
     #[test]
-    fn verbose_is_opt_in_and_only_changes_shell_expansion() {
+    fn verbose_is_opt_in_and_expands_all_non_mcp_tools() {
         assert!(!Cli::try_parse_from(["veyterm", "host"]).unwrap().verbose);
         assert!(
             Cli::try_parse_from(["veyterm", "host", "--verbose"])
@@ -1485,7 +1493,8 @@ mod verbose_display_tests {
         let original = app.chat.clone();
         assert!(app.display_chat().contains("⚙ bash ›"));
         assert!(!app.display_chat().contains("printf hello"));
-        assert!(app.display_chat().contains("/tmp/file"));
+        assert!(!app.display_chat().contains("/tmp/file"));
+        assert!(app.display_chat().contains("⚙ read ›"));
         app.verbose = true;
         assert_eq!(app.display_chat(), original);
         app.verbose = false;
@@ -1507,9 +1516,9 @@ mod tool_arrival_tests {
         let mut app = App::new("wss://test".into(), tx);
         app.update(gateway::Update::Sessions(json!({"sessions":[{"key":"s"}]})));
         app.selected = Some(0);
-        for verbose in [false, true, false] {
+        for (verbose, name) in [(false, "bash"), (true, "web_search"), (false, "read")] {
             app.verbose = verbose;
-            app.update(gateway::Update::Event(json!({"event":"agent","payload":{"sessionKey":"s","stream":"tool","data":{"phase":"start","name":"bash","args":{"command":"true"}}}})));
+            app.update(gateway::Update::Event(json!({"event":"agent","payload":{"sessionKey":"s","stream":"tool","data":{"phase":"start","name":name,"args":{"command":"true"}}}})));
         }
         let flags: Vec<_> = app
             .snapshot
@@ -1527,5 +1536,40 @@ mod tool_arrival_tests {
             .map(|r| r["data"]["autoExpand"].clone())
             .collect();
         assert_eq!(flags, vec![json!(false), json!(true), json!(false)]);
+    }
+}
+
+#[cfg(test)]
+mod mcp_display_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn mcp_arguments_are_hidden_in_both_verbose_modes() {
+        for name in ["mcp__tb_primary__read", "tb_primary.read", "mcp.read"] {
+            let data = json!({"name":name,"args":{"path":"private-path","options":{"limit":3}}});
+            assert_eq!(tool_call_label(&data), name);
+            let (tx, _) = mpsc::channel();
+            let mut app = App::new("test".into(), tx);
+            app.chat = format!("⚙ {}", tool_call_label(&data));
+            app.observed_tools
+                .borrow_mut()
+                .push(json!({"type":"tool_call","data":data}));
+            for verbose in [false, true] {
+                app.verbose = verbose;
+                assert_eq!(app.display_chat(), format!("⚙ {name}"));
+            }
+        }
+        for name in [
+            "bash",
+            "web_search",
+            "functions.exec",
+            "web.run",
+            "openclaw.gateway_exec",
+        ] {
+            assert!(
+                tool_call_label(&json!({"name":name,"args":{"query":"visible"}}))
+                    .contains("visible")
+            );
+        }
     }
 }

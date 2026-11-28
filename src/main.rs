@@ -706,12 +706,10 @@ mod tool_call_tests {
     use super::*;
 
     #[test]
-    fn displays_nested_mcp_arguments_and_shell_options() {
+    fn hides_mcp_arguments_and_preserves_shell_options() {
         let data = serde_json::json!({"name":"tb_primary.read", "args":{"path":"/notes", "options":{"limit":3}}});
         let label = tool_call_label(&data);
-        assert!(label.starts_with("tb_primary.read\n"));
-        let parsed: Value = serde_json::from_str(label.split_once('\n').unwrap().1).unwrap();
-        assert_eq!(parsed, data["args"]);
+        assert_eq!(label, "tb_primary.read");
         let shell = serde_json::json!({"name":"exec", "args":{"command":"pwd", "workdir":"/tmp"}});
         assert!(tool_call_label(&shell).contains("workdir"));
         assert_eq!(tool_call_label(&serde_json::json!({"name":"read"})), "read");
