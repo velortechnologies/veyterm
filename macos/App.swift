@@ -435,6 +435,76 @@ struct ToolDisclosure:View {
         }
     }
 }
+
+final class LinkTextView:NSTextView {
+    var linkCursorRects:[NSRect] = []
+    override var acceptsFirstResponder:Bool {true}
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        linkCursorRects.removeAll()
+        guard let layout = layoutManager, let container = textContainer, let storage = textStorage else {return}
+        layout.ensureLayout(for:container)
+        storage.enumerateAttribute(.link,in:NSRange(location:0,length:storage.length)) {value,range,_ in
+            guard value != nil else {return}
+            let glyphs = layout.glyphRange(forCharacterRange:range,actualCharacterRange:nil)
+            layout.enumerateEnclosingRects(forGlyphRange:glyphs,withinSelectedGlyphRange:NSRange(location:NSNotFound,length:0),in:container) {rect,_ in
+                let area = rect.offsetBy(dx:self.textContainerOrigin.x,dy:self.textContainerOrigin.y).intersection(self.visibleRect)
+                if !area.isEmpty {self.linkCursorRects.append(area);self.addCursorRect(area,cursor:.pointingHand)}
+            }
+        }
+    }
+}
+struct LinkedText:NSViewRepresentable {
+    let value:AttributedString
+    var font:NSFont = .systemFont(ofSize:NSFont.systemFontSize)
+    var color:NSColor = .labelColor
+    func makeNSView(context:Context)->LinkTextView {
+        let view = LinkTextView()
+        view.isEditable = false;view.isSelectable = true;view.drawsBackground = false
+        view.textContainerInset = .zero;view.textContainer?.lineFragmentPadding = 0
+        view.isHorizontallyResizable = false;view.isVerticallyResizable = true
+        view.textContainer?.widthTracksTextView = true
+        view.linkTextAttributes = [.foregroundColor:NSColor.linkColor,.cursor:NSCursor.pointingHand]
+        view.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        return view
+    }
+    func updateNSView(_ view:LinkTextView,context:Context) {
+        let result = NSMutableAttributedString(string:"")
+        for run in value.runs {
+            var f = font
+            let intent = run.inlinePresentationIntent ?? []
+            if intent.contains(.code) {f = .monospacedSystemFont(ofSize:font.pointSize,weight:.regular)}
+            if intent.contains(.stronglyEmphasized) {f = NSFontManager.shared.convert(f,toHaveTrait:.boldFontMask)}
+            if intent.contains(.emphasized) {f = NSFontManager.shared.convert(f,toHaveTrait:.italicFontMask)}
+            var attrs:[NSAttributedString.Key:Any] = [.font:f,.foregroundColor:color]
+            if intent.contains(.strikethrough) {attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue}
+            if let url = run.link {attrs[.link] = url;attrs[.cursor] = NSCursor.pointingHand;attrs[.foregroundColor] = NSColor.linkColor}
+            result.append(NSAttributedString(string:String(value[run.range].characters),attributes:attrs))
+        }
+        if view.textStorage?.isEqual(to:result) != true {view.textStorage?.setAttributedString(result)}
+        view.window?.invalidateCursorRects(for:view)
+    }
+    func sizeThatFits(_ proposal:ProposedViewSize,nsView:LinkTextView,context:Context)->CGSize? {
+        let width = max(1,proposal.width ?? 300)
+        nsView.textContainer?.containerSize = NSSize(width:width,height:CGFloat.greatestFiniteMagnitude)
+        guard let layout = nsView.layoutManager, let container = nsView.textContainer else {return nil}
+        layout.ensureLayout(for:container)
+        return CGSize(width:width,height:ceil(layout.usedRect(for:container).height))
+    }
+}
+struct InlineText:View {
+    let text:String
+    var font:NSFont = .systemFont(ofSize:NSFont.systemFontSize)
+    var color:NSColor = .labelColor
+    var body:some View {
+        let value = inline(text)
+        if value.runs.contains(where:{$0.link != nil}) {
+            LinkedText(value:value,font:font,color:color)
+        } else {
+            Text(value).font(Font(font)).foregroundStyle(Color(nsColor:color)).textSelection(.enabled)
+        }
+    }
+}
 struct MarkdownView: View {
     let text: String
     var verbose = false
@@ -443,11 +513,11 @@ struct MarkdownView: View {
             ForEach(Array(blocks(text).enumerated()),id:\.offset) { _,block in
                 switch block {
                 case .heading(let s,let level):
-                    Text(inline(s)).font(level == 1 ? .title2 : .headline).padding(.top,8).textSelection(.enabled)
+                    InlineText(text:s,font:level == 1 ? .systemFont(ofSize:22) : .boldSystemFont(ofSize:13)).padding(.top,8).textSelection(.enabled)
                 case .text(let s):
-                    Text(inline(s)).frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
+                    InlineText(text:s).frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
                 case .quote(let s):
-                    HStack {Rectangle().fill(Color.accentColor).frame(width:3);Text(inline(s)).foregroundStyle(.secondary).textSelection(.enabled)}.padding(.leading,8)
+                    HStack {Rectangle().fill(Color.accentColor).frame(width:3);InlineText(text:s,color:.secondaryLabelColor).textSelection(.enabled)}.padding(.leading,8)
                 case .code(let code,let language):
                     VStack(alignment:.leading,spacing:8) {
                         HStack {Text(language.isEmpty ? "Code" : language).font(.caption).foregroundStyle(.secondary);Spacer();Button {copyText(code)} label:{Image(systemName:"doc.on.doc")}.buttonStyle(.borderless).help("Copy code")}
@@ -473,7 +543,7 @@ struct MarkdownTable: View {
                 ForEach(Array(rows.enumerated()),id:\.offset) { index,row in
                     HStack(spacing:0) {
                         ForEach(Array(widths.enumerated()),id:\.offset) { column,width in
-                            Text(inline(column < row.count ? row[column] : "")).fontWeight(index == 0 ? .semibold : .regular)
+                            InlineText(text:column < row.count ? row[column] : "",font:.systemFont(ofSize:13,weight:index == 0 ? .semibold : .regular))
                                 .textSelection(.enabled).frame(width:width,alignment:.leading).padding(8)
                                 .frame(maxHeight:.infinity,alignment:.topLeading).border(Color.secondary.opacity(0.2),width:0.5)
                         }
@@ -690,7 +760,7 @@ struct MessageBubble: View {
                 if message.role == "tool" {
                     ToolDisclosure(text:message.text,verbose:message.autoExpand)
                 } else if isUser {
-                    Text(inline(message.text.isEmpty ? "Attachment" : message.text)).font(.system(size:14)).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+                    InlineText(text:message.text.isEmpty ? "Attachment" : message.text,font:.systemFont(ofSize:14)).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
                 } else {MarkdownView(text:message.text,verbose:message.autoExpand)}
                 ForEach(client.attachments.filter {message.mediaSources.contains($0.source)}) {item in
                     AttachmentView(client:client,item:item)
@@ -1279,6 +1349,26 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
         stopMonitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in self?.handleStopKey(event) }
         NSApp.activate(ignoringOtherApps:true)
         var args = Array(CommandLine.arguments.dropFirst())
+        if args.first == "--link-cursor-test" {
+            let view = LinkTextView(frame:NSRect(x:0,y:0,width:140,height:300))
+            view.textContainerInset = .zero;view.textContainer?.lineFragmentPadding = 0
+            view.textContainer?.containerSize = NSSize(width:140,height:1000)
+            let text = NSMutableAttributedString(string:"Plain text\nhttps://example.com/long/link/path",attributes:[.font:NSFont.systemFont(ofSize:14)])
+            text.addAttribute(.link,value:URL(string:"https://example.com/long/link/path")!,range:NSRange(location:11,length:text.length-11))
+            view.textStorage?.setAttributedString(text)
+            view.resetCursorRects()
+            precondition(!view.linkCursorRects.isEmpty)
+            precondition(view.linkCursorRects.allSatisfy {$0.minY >= 14})
+            let narrow = view.layoutManager!.usedRect(for:view.textContainer!).height
+            view.setFrameSize(NSSize(width:700,height:300))
+            view.textContainer?.containerSize = NSSize(width:700,height:1000)
+            view.resetCursorRects()
+            let wide = view.layoutManager!.usedRect(for:view.textContainer!).height
+            precondition(wide < narrow)
+            precondition(inline("[test](https://example.com)").runs.contains {$0.link != nil})
+            print("PASS: link-only cursor rectangles, wrapped links, resize layout, Markdown links")
+            NSApp.terminate(nil);return
+        }
         if args.first == "--self-test" {testing = true;selfTest();return}
         if args.first == "--window-close-test" {
             DispatchQueue.main.asyncAfter(deadline:.now()+0.2) {self.window.performClose(nil)}
