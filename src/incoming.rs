@@ -61,6 +61,16 @@ pub fn save(
     insecure: bool,
     pin: Option<&str>,
 ) -> Result<String, String> {
+    save_in(file, endpoint, insecure, pin, std::path::Path::new("."))
+}
+/// Download without forwarding Gateway credentials to another origin.
+pub fn save_in(
+    file: &File,
+    endpoint: &str,
+    insecure: bool,
+    pin: Option<&str>,
+    directory: &std::path::Path,
+) -> Result<String, String> {
     use std::io::Write;
     let mut base = url::Url::parse(endpoint).map_err(|e| e.to_string())?;
     base.set_scheme("https").map_err(|_| "invalid scheme")?;
@@ -85,7 +95,7 @@ pub fn save(
     if same_origin && let Ok(token) = std::env::var("VEYTERM_TOKEN") {
         request = request.bearer_auth(token);
     }
-    let mut response = request
+    let response = request
         .send()
         .map_err(|_| "Download request failed")?
         .error_for_status()
@@ -95,6 +105,32 @@ pub fn save(
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty() && *n != "." && *n != "..")
         .unwrap_or("incoming-file");
+    let extension = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("");
+    let name = if std::path::Path::new(name).extension().is_none() {
+        let suffix = match extension {
+            "image/png" => ".png",
+            "image/jpeg" => ".jpg",
+            "image/webp" => ".webp",
+            "image/gif" => ".gif",
+            "video/mp4" => ".mp4",
+            "video/quicktime" => ".mov",
+            "video/webm" => ".webm",
+            "audio/mpeg" => ".mp3",
+            "audio/wav" => ".wav",
+            "application/pdf" => ".pdf",
+            _ => "",
+        };
+        format!("{name}{suffix}")
+    } else {
+        name.to_owned()
+    };
     let mut chosen = None;
     for n in 0..10000 {
         let path = if n == 0 {
@@ -102,6 +138,7 @@ pub fn save(
         } else {
             format!("{name}.{n}")
         };
+        let path = directory.join(path);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -116,14 +153,23 @@ pub fn save(
         }
     }
     let (path, mut output) = chosen.ok_or("No unused filename")?;
-    if std::io::copy(&mut response, &mut output)
+    use std::io::Read;
+    const LIMIT: u64 = 512 * 1024 * 1024;
+    if std::io::copy(&mut response.take(LIMIT + 1), &mut output)
+        .and_then(|size| {
+            if size > LIMIT {
+                Err(std::io::Error::other("media exceeds 512 MiB"))
+            } else {
+                Ok(size)
+            }
+        })
         .and_then(|_| output.flush())
         .is_err()
     {
         let _ = std::fs::remove_file(&path);
         return Err("Download failed".into());
     }
-    Ok(path)
+    Ok(path.to_string_lossy().into_owned())
 }
 #[cfg(test)]
 mod tests {

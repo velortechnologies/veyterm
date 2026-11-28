@@ -1,8 +1,7 @@
-mod files;
-mod gateway;
-mod incoming;
-mod journal;
+use veyterm::{gateway, incoming, journal, shared::*};
+
 mod render;
+#[cfg(test)]
 use serde_json::Value;
 use std::{io, sync::mpsc, time::Duration};
 
@@ -20,729 +19,6 @@ const PINK: Color = Color::Rgb(240, 100, 190);
 const MUTED: Color = Color::Rgb(125, 140, 160);
 const BG: Color = Color::Rgb(13, 17, 26);
 
-struct Session {
-    name: String,
-    key: String,
-    model: String,
-    thinking: String,
-    reasoning: String,
-    provider: String,
-    context_used: Option<u64>,
-    context_limit: Option<u64>,
-}
-struct App {
-    journal: Option<journal::Journal>,
-    snapshot: std::cell::RefCell<Vec<Value>>,
-    had_connection: bool,
-    observed_tools: std::cell::RefCell<Vec<Value>>,
-    incoming: std::collections::VecDeque<incoming::File>,
-    media_since: u64,
-    media_refresh: Option<(std::time::Instant, String, u8)>,
-    seen_files: std::collections::HashSet<String>,
-    downloads: Vec<mpsc::Receiver<String>>,
-    tls_insecure: bool,
-    tls_pin: Option<String>,
-    endpoint: String,
-    sessions: Vec<Session>,
-    search: String,
-    selection: ListState,
-    selected: Option<usize>,
-    notice: String,
-    connection: String,
-    transport_notice: Option<String>,
-    view_epoch: u64,
-    request_serial: std::cell::Cell<u64>,
-    history_serial: u64,
-    usage: Value,
-    startup_session: Option<String>,
-    input: String,
-    cursor: usize,
-    catalog: Vec<Value>,
-    completion: Option<(Vec<String>, usize, String)>,
-    reasoning_pending: Option<String>,
-    command_refresh: bool,
-    models: Vec<Value>,
-    modal_filter: String,
-    modal: Option<(String, Vec<String>, ListState)>,
-    chat: String,
-    scroll: u16,
-    page_height: u16,
-    max_scroll: u16,
-    follow: bool,
-    working: bool,
-    active_runs: std::collections::HashSet<String>,
-    finished_runs: std::collections::HashSet<String>,
-    live_run: Option<String>,
-    live: String,
-    tick: usize,
-    commands: mpsc::Sender<gateway::Request>,
-}
-impl App {
-    fn new(endpoint: String, commands: mpsc::Sender<gateway::Request>) -> Self {
-        Self {
-            endpoint,
-            commands,
-            input: String::new(),
-            cursor: 0,
-            catalog: Vec::new(),
-            completion: None,
-            reasoning_pending: None,
-            command_refresh: false,
-            models: Vec::new(),
-            modal_filter: String::new(),
-            modal: None,
-            chat: String::new(),
-            scroll: 0,
-            page_height: 1,
-            max_scroll: 0,
-            follow: true,
-            working: false,
-            active_runs: Default::default(),
-            finished_runs: Default::default(),
-            live_run: None,
-            live: String::new(),
-            tick: 0,
-            sessions: Vec::new(),
-            incoming: Default::default(),
-            media_since: u64::MAX,
-            media_refresh: None,
-            seen_files: Default::default(),
-            downloads: Vec::new(),
-            tls_insecure: false,
-            tls_pin: None,
-            connection: "DISCONNECTED".into(),
-            transport_notice: None,
-            view_epoch: 0,
-            request_serial: std::cell::Cell::new(0),
-            history_serial: 0,
-            journal: None,
-            snapshot: std::cell::RefCell::new(Vec::new()),
-            had_connection: false,
-            observed_tools: std::cell::RefCell::new(Vec::new()),
-            usage: Value::Null,
-            startup_session: None,
-            search: String::new(),
-            selection: ListState::default().with_selected(Some(0)),
-            selected: None,
-            notice: "Connecting to Gateway…".into(),
-        }
-    }
-    fn observe_run(&mut self, payload: &Value, finished: bool) {
-        if let Some(run_id) = payload["runId"].as_str() {
-            if finished {
-                self.active_runs.remove(run_id);
-            } else {
-                self.active_runs.insert(run_id.to_owned());
-            }
-            self.working = !self.active_runs.is_empty();
-        } else {
-            // Older Gateways/events may omit runId.
-            if finished {
-                self.active_runs.clear();
-            }
-            self.working = !finished;
-        }
-    }
-    fn schedule_media_refresh(&mut self) {
-        if let Some(i) = self.selected {
-            self.media_refresh = Some((
-                std::time::Instant::now() + Duration::from_secs(1),
-                self.sessions[i].key.clone(),
-                3,
-            ));
-        }
-    }
-    fn log(&self, kind: &str, data: Value) {
-        if let Some(journal) = &self.journal {
-            journal.record(kind, data);
-        }
-    }
-
-    fn session_metadata(&self) -> Value {
-        let session = self.selected.and_then(|i| self.sessions.get(i));
-        let server = url::Url::parse(&self.endpoint)
-            .ok()
-            .and_then(|url| {
-                Some(format!(
-                    "{}:{}",
-                    url.host_str()?,
-                    url.port_or_known_default()?
-                ))
-            })
-            .unwrap_or_else(|| self.endpoint.clone());
-        serde_json::json!({
-            "host": self.endpoint, "server": server,
-            "name": session.map(|s| s.name.as_str()),
-            "sessionKey": session.map(|s| s.key.as_str())
-        })
-    }
-
-    fn log_session(&self) {
-        self.snapshot.borrow_mut().clear();
-        self.observed_tools.borrow_mut().clear();
-        self.log("session", self.session_metadata());
-    }
-
-    fn message_record(&self, role: &str, text: &str) -> Value {
-        journal::entry(
-            if role == "user" && text.starts_with('/') {
-                "command"
-            } else {
-                "message"
-            },
-            serde_json::json!({"role":role, "text":text}),
-        )
-    }
-
-    fn log_message(&self, record: &Value) {
-        self.snapshot.borrow_mut().push(record.clone());
-        if let Some(journal) = &self.journal {
-            journal.record_entry(record);
-        }
-    }
-
-    fn history_records(&self, payload: &Value) {
-        let mut records: Vec<_> = payload["messages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| matches!(m["role"].as_str(), Some("user" | "assistant")))
-            .filter_map(|m| {
-                let text = message_text(m);
-                if text.is_empty() {
-                    return None;
-                }
-                let mut record = self.message_record(m["role"].as_str().unwrap(), &text);
-                if let Some(timestamp) = m.get("timestamp") {
-                    record["timestamp"] = timestamp.clone();
-                }
-                Some(record)
-            })
-            .collect();
-        // History is a display/snapshot source, never a journal event. A refresh
-        // may contain the entire session, including messages predating this client.
-        records.extend(self.observed_tools.borrow().iter().cloned());
-        records.sort_by_key(|record| record["timestamp"].as_u64().unwrap_or_default());
-        *self.snapshot.borrow_mut() = records;
-    }
-
-    fn request(&self, method: &str, params: Value) {
-        let serial = self.request_serial.get() + 1;
-        self.request_serial.set(serial);
-        if method == "chat.send" {
-            if let Some(text) = params["message"].as_str() {
-                let record = self.message_record("user", text);
-                self.log_message(&record);
-            }
-        }
-        let _ = self.commands.send(gateway::Request {
-            method: method.into(),
-            params,
-            epoch: self.view_epoch,
-            serial,
-        });
-    }
-    fn history(&self) {
-        if let Some(i) = self.selected {
-            self.request(
-                "commands.list",
-                serde_json::json!({"sessionKey":self.sessions[i].key,"includeArgs":true}),
-            );
-            self.request(
-                "models.list",
-                serde_json::json!({"sessionKey":self.sessions[i].key}),
-            );
-            self.request(
-                "chat.history",
-                serde_json::json!({"sessionKey":self.sessions[i].key,"limit":100}),
-            );
-        }
-    }
-    fn visible(&self) -> Vec<usize> {
-        let query = self.search.to_lowercase();
-        self.sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                format!("{} {}", s.name, s.key)
-                    .to_lowercase()
-                    .contains(&query)
-            })
-            .map(|(i, _)| i)
-            .collect()
-    }
-    fn move_selection(&mut self, delta: isize) {
-        let count = self.visible().len() + 1; // Last item is always New session.
-        let current = self.selection.selected().unwrap_or(0).min(count - 1);
-        let next = current.saturating_add_signed(delta).min(count - 1);
-        self.selection.select(Some(next));
-    }
-    fn pick(&mut self) {
-        self.view_epoch += 1;
-        let visible = self.visible();
-        if let Some(&id) = visible.get(self.selection.selected().unwrap_or(0)) {
-            self.media_since = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            self.media_refresh = None;
-            self.selected = Some(id);
-            self.log_session();
-            self.finished_runs.clear();
-            self.active_runs.clear();
-            self.working = false;
-            self.live.clear();
-            self.live_run = None;
-            self.chat.clear();
-            self.history();
-            self.scroll = 0;
-            self.follow = true;
-            self.notice.clear();
-            self.request(
-                "chat.history",
-                serde_json::json!({"sessionKey":self.sessions[id].key,"limit":100}),
-            );
-        } else {
-            self.request(
-                "sessions.create",
-                serde_json::json!({"displayName":"session"}),
-            );
-        }
-    }
-}
-fn context_label(session: &Session, models: &[Value]) -> String {
-    let limit = session.context_limit.or_else(|| {
-        models
-            .iter()
-            .find(|m| {
-                let id = m["id"].as_str().unwrap_or("");
-                let provider = m["provider"].as_str().unwrap_or("");
-                !id.is_empty()
-                    && (session.model == format!("{provider}/{id}")
-                        || (session.model == id
-                            && (provider.is_empty() || provider == session.provider)))
-            })
-            .and_then(|m| {
-                m["contextWindow"]
-                    .as_u64()
-                    .or_else(|| m["contextTokens"].as_u64())
-            })
-            .filter(|n| *n > 0)
-    });
-    fn k(n: Option<u64>) -> String {
-        n.map(|n| {
-            format!("{:.1}", n as f64 / 1000.0)
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_owned()
-                + "k"
-        })
-        .unwrap_or_else(|| "?".into())
-    }
-    format!("{}/{}", k(session.context_used), k(limit))
-}
-
-fn field(value: &Value, names: &[&str]) -> String {
-    names
-        .iter()
-        .find_map(|name| value[*name].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("unknown")
-        .to_string()
-}
-impl App {
-    fn update(&mut self, update: gateway::Update) {
-        match update {
-            gateway::Update::Response(request, payload, ok) => {
-                if let Some(key) = request.params["sessionKey"].as_str()
-                    && !self.selected.is_some_and(|i| self.sessions[i].key == key)
-                {
-                    return;
-                }
-                if request.method == "chat.history" {
-                    if request.epoch != self.view_epoch || request.serial < self.history_serial {
-                        return;
-                    }
-                    self.history_serial = request.serial;
-                }
-                if request.method == "chat.send"
-                    && let Some(local) = request.params["idempotencyKey"].as_str()
-                {
-                    if !ok {
-                        self.active_runs.remove(local);
-                        self.working = !self.active_runs.is_empty();
-                    } else if let Some(actual) = payload["runId"].as_str()
-                        && actual != local
-                        && self.active_runs.remove(local)
-                        && !self.finished_runs.contains(actual)
-                    {
-                        self.active_runs.insert(actual.into());
-                    }
-                    self.working = !self.active_runs.is_empty();
-                }
-                if !ok {
-                    self.notice = format!("{}: {}", request.method, payload);
-                    if request.method == "sessions.patch" {
-                        self.reasoning_pending = None;
-                    }
-                    return;
-                }
-                self.update(gateway::Update::Reply(request.method, payload));
-            }
-            gateway::Update::RequestFailed(request) => {
-                if request.method == "chat.send" {
-                    if let Some(id) = request.params["idempotencyKey"].as_str() {
-                        self.active_runs.remove(id);
-                    }
-                    self.working = !self.active_runs.is_empty();
-                    if self
-                        .selected
-                        .is_some_and(|i| request.params["sessionKey"] == self.sessions[i].key)
-                    {
-                        self.notice =
-                            "Message delivery unconfirmed; check history before resending".into();
-                    }
-                }
-            }
-
-            gateway::Update::Reply(method, payload) => {
-                if method == "commands.list" {
-                    self.catalog = payload["commands"].as_array().cloned().unwrap_or_default();
-                }
-                if method == "models.list" {
-                    self.models = payload["models"].as_array().cloned().unwrap_or_default();
-                    if self.modal.is_some()
-                        && self
-                            .modal
-                            .as_ref()
-                            .is_some_and(|(_, options, _)| options.len() <= 1)
-                    {
-                        let kind = self.modal.as_ref().unwrap().0.clone();
-                        self.open_modal(&kind);
-                    }
-                }
-                if method == "chat.send"
-                    && (self.command_refresh || self.reasoning_pending.is_some())
-                {
-                    self.request("sessions.list", serde_json::json!({"limit":200,"includeDerivedTitles":true,"excludeSubagents":true}));
-                }
-                if method == "sessions.patch" {
-                    if let Some(value) = self.reasoning_pending.take()
-                        && let Some(i) = self.selected
-                    {
-                        self.sessions[i].reasoning = value;
-                    }
-                    self.notice = "Session settings updated".into();
-                    self.request("sessions.list", serde_json::json!({"limit":200,"includeDerivedTitles":true,"excludeSubagents":true}));
-                }
-                if method == "error" {
-                    self.reasoning_pending = None;
-                    self.notice = payload.to_string();
-                    self.active_runs.clear();
-                    self.working = false;
-                }
-                if method == "sessions.create" {
-                    let key = payload["key"]
-                        .as_str()
-                        .or(payload["session"]["key"].as_str());
-                    if let Some(key) = key {
-                        self.sessions.push(Session {
-                            name: "session".into(),
-                            key: key.into(),
-                            model: "unknown".into(),
-                            thinking: "unknown".into(),
-                            reasoning: "unknown".into(),
-                            provider: String::new(),
-                            context_used: None,
-                            context_limit: None,
-                        });
-                        self.selected = Some(self.sessions.len() - 1);
-                        self.log_session();
-                        self.notice.clear();
-                        self.chat.clear();
-                        self.input.clear();
-                        self.cursor = 0;
-                        self.history();
-                    } else {
-                        self.notice = "Created; refresh session list to select".into();
-                    }
-                }
-                if method == "chat.history" {
-                    if let Some(messages) = payload["messages"].as_array() {
-                        for message in messages.iter().filter(|m| m["role"] == "assistant") {
-                            let new_reply = message["timestamp"]
-                                .as_u64()
-                                .is_some_and(|t| t >= self.media_since);
-                            let mut files = Vec::new();
-                            incoming::collect(message, &mut files);
-                            for file in files {
-                                if new_reply && self.seen_files.insert(file.url.clone()) {
-                                    self.incoming.push_back(file);
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(i) = self.selected
-                        && let Some(t) = payload["thinkingLevel"].as_str()
-                    {
-                        self.sessions[i].thinking = t.into();
-                    }
-
-                    // Delayed post-command/media refreshes can contain a snapshot
-                    // from before the next chat.send. Keep the optimistic user turn
-                    // and live tool output until the run finishes; final events
-                    // schedule fresh history again. Media above is still collected.
-                    if !self.working {
-                        self.history_records(&payload);
-                        self.chat = payload["messages"]
-                            .as_array()
-                            .map(|rows| {
-                                rows.iter()
-                                    .filter_map(|m| {
-                                        let role = m["role"].as_str()?;
-                                        if role != "user" && role != "assistant" {
-                                            return None;
-                                        }
-                                        let text = message_text(m);
-                                        if text.is_empty() {
-                                            None
-                                        } else {
-                                            Some(format!("{role} › {text}"))
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n\n")
-                            })
-                            .unwrap_or_default();
-                    }
-                }
-            }
-            gateway::Update::Event(v) => {
-                let p = &v["payload"];
-                if p["runId"]
-                    .as_str()
-                    .is_some_and(|id| self.finished_runs.contains(id))
-                {
-                    return;
-                }
-                if self.selected.is_some_and(|i| {
-                    p["sessionKey"].as_str() == Some(self.sessions[i].key.as_str())
-                }) {
-                    if v["event"] == "chat" || v["event"] == "agent" {
-                        let mut files = Vec::new();
-                        incoming::collect(p, &mut files);
-                        for file in files {
-                            if self.seen_files.insert(file.url.clone()) {
-                                self.incoming.push_back(file);
-                            }
-                        }
-                    }
-                    if v["event"] == "chat" {
-                        self.notice =
-                            format!("Agent: {}", p["state"].as_str().unwrap_or("working"));
-                        if p["state"] == "delta" {
-                            self.live = message_text(&p["message"]);
-                            self.live_run = p["runId"].as_str().map(str::to_owned);
-                            self.observe_run(p, false);
-                        } else if matches!(p["state"].as_str(), Some("final" | "aborted" | "error"))
-                        {
-                            self.view_epoch += 1;
-                            if let Some(id) = p["runId"].as_str() {
-                                self.finished_runs.insert(id.into());
-                            }
-                            self.observe_run(p, true);
-                            self.command_refresh = false;
-                            self.reasoning_pending = None;
-                            self.request("sessions.list", serde_json::json!({"limit":200,"includeDerivedTitles":true,"excludeSubagents":true}));
-                            let final_text = message_text(&p["message"]);
-                            self.schedule_media_refresh();
-
-                            let owns_live = self.live_run.as_deref() == p["runId"].as_str();
-                            let text = if final_text.is_empty() && owns_live {
-                                self.live_run = None;
-                                std::mem::take(&mut self.live)
-                            } else {
-                                if owns_live {
-                                    self.live.clear();
-                                    self.live_run = None;
-                                }
-                                final_text
-                            };
-                            if !text.is_empty() {
-                                self.log_message(&self.message_record("assistant", &text));
-                                self.chat.push_str(&format!("\n\nassistant › {text}"));
-                            }
-                        } else if p["state"] == "status" {
-                            self.observe_run(p, false);
-                        }
-                    }
-                    if v["event"] == "agent" {
-                        let data = &p["data"];
-                        if p["stream"] == "lifecycle" {
-                            match data["phase"].as_str() {
-                                Some("start") => self.observe_run(p, false),
-                                Some("end" | "error") => {
-                                    // chat terminal owns run retirement. A lifecycle end
-                                    // can precede its final and another run's start.
-                                    self.working = !self.active_runs.is_empty();
-                                    self.schedule_media_refresh();
-                                }
-                                _ => (),
-                            }
-                        }
-                        if p["stream"] == "tool" {
-                            self.observe_run(p, false);
-                            if data["phase"] == "start" {
-                                let record = journal::entry(
-                                    "tool_call",
-                                    serde_json::json!({
-                                        "name": data["name"], "args": data["args"]
-                                    }),
-                                );
-                                self.observed_tools.borrow_mut().push(record.clone());
-                                self.snapshot.borrow_mut().push(record.clone());
-                                if let Some(journal) = &self.journal {
-                                    journal.record_entry(&record);
-                                }
-                                self.chat
-                                    .push_str(&format!("\n\n⚙ {}", tool_call_label(data)));
-                            }
-                        }
-                    }
-                }
-            }
-
-            gateway::Update::Status(status) => {
-                let restored =
-                    status.starts_with("CONNECTED") && !self.connection.starts_with("CONNECTED");
-                if status.starts_with("CONNECTED") {
-                    if restored && self.had_connection {
-                        self.log("connection", serde_json::json!({"status":"restored"}));
-                    }
-                    self.had_connection = true;
-                }
-                self.connection = status;
-                if restored {
-                    if self.transport_notice.as_deref() == Some(self.notice.as_str()) {
-                        self.notice.clear();
-                    }
-                    self.transport_notice = None;
-                    if self.selected.is_some() {
-                        self.history();
-                    }
-                }
-            }
-            gateway::Update::Error(error) => {
-                if self.connection.starts_with("CONNECTED") {
-                    self.log("connection", serde_json::json!({"status":"disconnected"}));
-                }
-                self.connection = "DISCONNECTED".into();
-                self.view_epoch += 1;
-                self.live.clear();
-                self.live_run = None;
-                self.media_refresh = None;
-                self.reasoning_pending = None;
-                self.command_refresh = false;
-                self.transport_notice = Some(error.clone());
-                self.active_runs.clear();
-                self.working = false;
-                self.notice = error;
-                self.usage = Value::Null;
-            }
-            gateway::Update::Usage(usage) => self.usage = usage,
-            gateway::Update::Sessions(payload) => {
-                let selected_key = self
-                    .selected
-                    .and_then(|i| self.sessions.get(i))
-                    .map(|s| s.key.clone());
-                if let Some(rows) = payload["sessions"].as_array() {
-                    self.sessions = rows
-                        .iter()
-                        .filter(|r| r["key"].is_string())
-                        .map(|r| {
-                            let mut model = field(r, &["model", "modelOverride"]);
-                            if model == "unknown" {
-                                model = field(&payload["defaults"], &["model"]);
-                            }
-                            Session {
-                                name: field(r, &["label", "displayName", "derivedTitle", "key"]),
-                                key: field(r, &["key"]),
-                                context_used: if r["totalTokensFresh"] == false
-                                    || r["usageReport"]["state"] == "unavailable"
-                                {
-                                    None
-                                } else {
-                                    r["totalTokens"].as_u64()
-                                },
-                                context_limit: r["contextTokens"].as_u64().filter(|n| *n > 0),
-                                model,
-                                thinking: inherited(r, &payload["defaults"], "thinkingLevel"),
-                                reasoning: inherited(r, &payload["defaults"], "reasoningLevel"),
-                                provider: field(r, &["modelProvider", "providerOverride"]),
-                            }
-                        })
-                        .collect();
-                    self.selected = selected_key
-                        .and_then(|key| self.sessions.iter().position(|s| s.key == key));
-                    if let Some(target) = self.startup_session.take() {
-                        match resolve_startup_session(rows, &target) {
-                            Ok(key) => {
-                                if let Some(index) = self.sessions.iter().position(|s| s.key == key)
-                                {
-                                    self.selection.select(Some(index));
-                                    self.pick();
-                                }
-                            }
-                            Err(error) => {
-                                self.notice = error;
-                                return;
-                            }
-                        }
-                    }
-                    let max = self.visible().len();
-                    self.selection
-                        .select(Some(self.selection.selected().unwrap_or(0).min(max)));
-                    if self.selected.is_none() {
-                        self.notice = format!("{} sessions loaded", self.sessions.len());
-                    }
-                } else {
-                    self.notice = "Unexpected sessions.list response".into();
-                }
-            }
-        }
-    }
-    fn quota(&self, provider: Option<&str>) -> String {
-        let Some(providers) = self.usage["providers"].as_array() else {
-            return "quota unavailable".into();
-        };
-        let Some(provider) = provider else {
-            return "quota: select session".into();
-        };
-        for p in providers {
-            if p["provider"].as_str() != Some(provider) {
-                continue;
-            }
-            if let Some(windows) = p["windows"].as_array() {
-                let labels = windows
-                    .iter()
-                    .filter_map(|w| {
-                        let label = w["label"].as_str()?;
-                        let used = w["usedPercent"].as_f64()?;
-                        Some(format!(
-                            "{} {:.0}%",
-                            label,
-                            (100.0 - used).clamp(0.0, 100.0)
-                        ))
-                    })
-                    .collect::<Vec<_>>();
-                if !labels.is_empty() {
-                    return labels.join(" / ");
-                }
-            }
-        }
-        "quota unavailable".into()
-    }
-}
 fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     frame.render_widget(
@@ -809,9 +85,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
     );
     if let Some(selected) = app.selected {
         let body = if app.live.is_empty() {
-            app.chat.clone()
+            app.display_chat()
         } else {
-            format!("{}\n\nassistant › {}", app.chat, app.live)
+            format!("{}\n\nassistant › {}", app.display_chat(), app.live)
         };
         let body = render::tables(&body);
         let mut user = false;
@@ -901,13 +177,17 @@ fn draw(frame: &mut Frame, app: &mut App) {
                     .fg(CYAN)
                     .add_modifier(Modifier::BOLD),
             );
-        frame.render_stateful_widget(list, rows[2], &mut app.selection);
+        let mut state = ListState::default()
+            .with_selected(app.selection.selected())
+            .with_offset(app.selection.offset);
+        frame.render_stateful_widget(list, rows[2], &mut state);
+        app.selection.offset = state.offset();
     }
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(
                 if app.selected.is_some() {
-                    " F2 model · F3 thinking · F4 reasoning · F8 stop · C-q quit"
+                    " F2 model · F3 thinking · F4 reasoning · F5 verbose · F8 stop · C-q quit"
                 } else {
                     " ↑↓ select · PgUp/PgDn page · Home/End · Enter open · type search · C-q quit"
                 },
@@ -967,8 +247,13 @@ fn draw(frame: &mut Frame, app: &mut App) {
     });
     let quota = app.quota(selected.map(|s| s.provider.as_str()));
     frame.render_widget(
-        Paragraph::new(vec![Line::raw(format!(" {} │ {}", details, quota))])
-            .style(Style::default().bg(Color::Rgb(27, 38, 52)).fg(CYAN)),
+        Paragraph::new(vec![Line::raw(format!(
+            " {} │ {} │ {}",
+            details,
+            if app.verbose { "verb" } else { "noverb" },
+            quota
+        ))])
+        .style(Style::default().bg(Color::Rgb(27, 38, 52)).fg(CYAN)),
         rows[5],
     );
     if let Some((kind, options, state)) = &mut app.modal {
@@ -987,6 +272,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
             .filter(|v| v.to_lowercase().contains(&query))
             .map(|v| ListItem::new(v.as_str()))
             .collect();
+        let mut terminal_state = ListState::default()
+            .with_selected(state.selected())
+            .with_offset(state.offset);
         frame.render_stateful_widget(
             List::new(items)
                 .block(Block::bordered().title(format!(
@@ -1002,8 +290,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 )
                 .style(Style::default().bg(BG)),
             popup,
-            state,
+            &mut terminal_state,
         );
+        state.offset = terminal_state.offset();
     }
     if let Some(file) = app.incoming.front() {
         let width = area.width.saturating_sub(4).min(90);
@@ -1039,39 +328,7 @@ fn run(
     let mut modal_was_open = false;
     let mut escape_prefix = false;
     loop {
-        if let Some(error) = app.journal.as_ref().and_then(journal::Journal::take_error) {
-            app.notice = error;
-            dirty = true;
-        }
-        app.downloads.retain(|rx| match rx.try_recv() {
-            Ok(status) => {
-                app.chat.push_str(&format!("\n\n{status}"));
-                dirty = true;
-                false
-            }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(_) => false,
-        });
-        if app
-            .media_refresh
-            .as_ref()
-            .is_some_and(|(at, _, _)| std::time::Instant::now() >= *at)
-        {
-            let (_, key, remaining) = app.media_refresh.take().unwrap();
-            if app.selected.is_some_and(|i| app.sessions[i].key == key) {
-                app.request(
-                    "chat.history",
-                    serde_json::json!({"sessionKey":key,"limit":200}),
-                );
-                if remaining > 1 {
-                    app.media_refresh = Some((
-                        std::time::Instant::now() + Duration::from_secs(1),
-                        key,
-                        remaining - 1,
-                    ));
-                }
-            }
-        }
+        dirty |= app.poll_background();
         for update in rx.try_iter() {
             app.update(update);
             dirty = true;
@@ -1230,17 +487,7 @@ fn run(
         }
         match key.code {
             KeyCode::F(4) if app.selected.is_some() && app.reasoning_pending.is_none() => {
-                let i = app.selected.unwrap();
-                let next = match app.sessions[i].reasoning.as_str() {
-                    "on" => "stream",
-                    "stream" => "off",
-                    _ => "on",
-                };
-                app.request(
-                    "chat.send",
-                    serde_json::json!({"sessionKey":app.sessions[i].key,"message":format!("/reasoning {next}"),"idempotencyKey":format!("veyterm-reasoning-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos())}),
-                );
-                app.reasoning_pending = Some(next.into());
+                app.cycle_reasoning();
             }
             KeyCode::F(n @ (2 | 3)) if app.selected.is_some() => {
                 let kind = if n == 2 { "model" } else { "thinkingLevel" };
@@ -1250,6 +497,9 @@ fn run(
                     "models.list",
                     serde_json::json!({"sessionKey":app.sessions[app.selected.unwrap()].key}),
                 );
+            }
+            KeyCode::F(5) => {
+                app.verbose = !app.verbose;
             }
             KeyCode::F(8) => {
                 if let Some(i) = app.selected {
@@ -1351,24 +601,6 @@ fn run(
         }
     }
 }
-#[derive(clap::Parser)]
-#[command(version, about = "OpenClaw terminal client")]
-struct Cli {
-    /// Gateway host:port or wss:// URL
-    endpoint: String,
-    /// Open a session by exact name, session ID, or key
-    #[arg(short = 's', long = "session", value_name = "NAME_OR_ID")]
-    session: Option<String>,
-    /// Append session activity as NDJSON (without binary attachments)
-    #[arg(short = 'l', long, value_name = "FILENAME")]
-    log: Option<std::path::PathBuf>,
-    /// SHA-256 fingerprint of the DER leaf certificate
-    #[arg(long, value_name = "HEX", conflicts_with = "tls_insecure")]
-    tls_sha256: Option<String>,
-    /// Disable TLS certificate verification (self-signed gateways)
-    #[arg(long)]
-    tls_insecure: bool,
-}
 fn main() -> io::Result<()> {
     use clap::Parser;
     let cli = Cli::parse();
@@ -1386,6 +618,7 @@ fn main() -> io::Result<()> {
         .as_ref()
         .map(|path| journal::Journal::open(path, &endpoint, cli.session.as_deref()))
         .transpose()?;
+    app.verbose = cli.verbose;
     app.startup_session = cli.session;
     app.tls_insecure = cli.tls_insecure;
     app.tls_pin = pin.clone();
@@ -1405,97 +638,6 @@ fn main() -> io::Result<()> {
     result
 }
 
-fn message_text(m: &Value) -> String {
-    if let Some(s) = m["content"].as_str() {
-        return s.into();
-    }
-    m["content"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|v| v["type"] == "text")
-                .filter_map(|v| v["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
-}
-
-fn inherited(row: &Value, defaults: &Value, name: &str) -> String {
-    row[name]
-        .as_str()
-        .or(defaults[name].as_str())
-        .unwrap_or("default")
-        .into()
-}
-
-impl App {
-    fn move_cursor_vertical(&mut self, direction: isize) {
-        let start = self.input[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
-        let column = self.input[start..self.cursor].chars().count();
-        let target = if direction < 0 {
-            if start == 0 {
-                return;
-            }
-            let end = start - 1;
-            (self.input[..end].rfind('\n').map_or(0, |i| i + 1), end)
-        } else {
-            let Some(end) = self.input[self.cursor..]
-                .find('\n')
-                .map(|i| self.cursor + i)
-            else {
-                return;
-            };
-            let start = end + 1;
-            (
-                start,
-                self.input[start..]
-                    .find('\n')
-                    .map_or(self.input.len(), |i| start + i),
-            )
-        };
-        self.cursor = self.input[target.0..target.1]
-            .char_indices()
-            .nth(column)
-            .map_or(target.1, |(i, _)| target.0 + i);
-    }
-}
-
-impl App {
-    fn word_move(&mut self, right: bool) {
-        if self.selected.is_none() {
-            return;
-        }
-        if right {
-            while let Some(c) = self.input[self.cursor..].chars().next() {
-                if c.is_whitespace() {
-                    break;
-                }
-                self.cursor += c.len_utf8();
-            }
-            while let Some(c) = self.input[self.cursor..].chars().next() {
-                if !c.is_whitespace() {
-                    break;
-                }
-                self.cursor += c.len_utf8();
-            }
-        } else {
-            while let Some(c) = self.input[..self.cursor].chars().next_back() {
-                if !c.is_whitespace() {
-                    break;
-                }
-                self.cursor -= c.len_utf8();
-            }
-            while let Some(c) = self.input[..self.cursor].chars().next_back() {
-                if c.is_whitespace() {
-                    break;
-                }
-                self.cursor -= c.len_utf8();
-            }
-        }
-    }
-}
-
 fn command_color() -> Color {
     let colorterm = std::env::var("COLORTERM")
         .unwrap_or_default()
@@ -1510,252 +652,6 @@ fn command_color() -> Color {
     }
 }
 
-impl App {
-    fn open_modal(&mut self, kind: &str) {
-        let Some(i) = self.selected else {
-            return;
-        };
-        let current = if kind == "model" {
-            &self.sessions[i].model
-        } else {
-            &self.sessions[i].thinking
-        };
-        let mut options = vec!["default".to_owned()];
-        if kind == "model" {
-            options.extend(self.models.iter().filter_map(|m| {
-                let id = m["id"].as_str()?;
-                let provider = m["provider"].as_str().unwrap_or("");
-                Some(
-                    if provider.is_empty() || id.starts_with(&format!("{provider}/")) {
-                        id.into()
-                    } else {
-                        format!("{provider}/{id}")
-                    },
-                )
-            }));
-        } else if let Some(m) = self.models.iter().find(|m| {
-            m["id"].as_str().is_some_and(|id| {
-                id == self.sessions[i].model || self.sessions[i].model.ends_with(&format!("/{id}"))
-            })
-        }) && let Some(levels) = m["thinkingLevels"].as_array()
-        {
-            options.extend(
-                levels
-                    .iter()
-                    .filter_map(|v| v.as_str().or_else(|| v["id"].as_str()).map(str::to_owned)),
-            );
-        }
-        options.sort_by_cached_key(|value| value.to_lowercase());
-        options.dedup();
-        let selected = options
-            .iter()
-            .position(|v| v == current || v.ends_with(&format!("/{current}")))
-            .unwrap_or(0);
-        let selected = if self.modal_filter.is_empty() {
-            selected
-        } else {
-            0
-        };
-        self.modal = Some((
-            kind.into(),
-            options,
-            ListState::default().with_selected(Some(selected)),
-        ));
-    }
-}
-
-impl App {
-    fn complete(&mut self, reverse: bool) {
-        if !self.input.starts_with('/') {
-            return;
-        }
-        // A completed directory starts a new completion scope on the next Tab.
-        if self.input.starts_with("/attach ") && self.input[..self.cursor].ends_with('/') {
-            self.completion = None;
-        }
-        if let Some((choices, index, suffix)) = &mut self.completion {
-            *index = if reverse {
-                (*index + choices.len() - 1) % choices.len()
-            } else {
-                (*index + 1) % choices.len()
-            };
-            self.input = format!("{}{}", choices[*index], suffix);
-            self.cursor = choices[*index].len();
-            return;
-        }
-        let prefix = &self.input[..self.cursor];
-        let mut choices = Vec::new();
-        if let Some(path) = prefix.strip_prefix("/attach ") {
-            choices = files::complete(path);
-        } else if !prefix.contains(char::is_whitespace) {
-            choices.push("/attach".into());
-            choices.push("/save".into());
-            for c in &self.catalog {
-                if let Some(name) = c["name"].as_str() {
-                    choices.push(format!("/{}", name.trim_start_matches('/')));
-                }
-                if let Some(aliases) = c["textAliases"].as_array() {
-                    choices.extend(aliases.iter().filter_map(|a| a.as_str().map(str::to_owned)));
-                }
-            }
-        } else {
-            let start = prefix.rfind(char::is_whitespace).unwrap() + 1;
-            let head = &prefix[..start];
-            let words: Vec<_> = prefix.split_whitespace().collect();
-            let command = words.first().copied().unwrap_or("");
-            let arg_index = head.split_whitespace().count().saturating_sub(1);
-            if command == "/model" && arg_index == 0 {
-                for m in &self.models {
-                    if let (Some(provider), Some(id)) = (m["provider"].as_str(), m["id"].as_str()) {
-                        choices.push(format!("{head}{provider}/{id}"));
-                    }
-                }
-            }
-            for c in &self.catalog {
-                let matches = c["name"]
-                    .as_str()
-                    .is_some_and(|n| n.trim_start_matches('/') == command.trim_start_matches('/'))
-                    || c["textAliases"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == command));
-                if matches && let Some(values) = c["args"][arg_index]["choices"].as_array() {
-                    for v in values {
-                        if let Some(value) = v.as_str().or(v["value"].as_str()) {
-                            choices.push(format!("{head}{value}"));
-                        }
-                    }
-                }
-            }
-        }
-        choices.retain(|v| v.starts_with(prefix));
-        choices.sort();
-        choices.dedup();
-        if choices.is_empty() {
-            return;
-        }
-        let suffix = self.input[self.cursor..].to_owned();
-        if !suffix.starts_with(char::is_whitespace) {
-            for choice in &mut choices {
-                if !choice.ends_with('/') {
-                    choice.push(' ');
-                }
-            }
-        }
-        let index = if reverse { choices.len() - 1 } else { 0 };
-        self.input = format!("{}{}", choices[index], suffix);
-        self.cursor = choices[index].len();
-        self.completion = Some((choices, index, suffix));
-    }
-}
-
-impl App {
-    fn send_chat(&mut self, message: String) {
-        if message.trim() == "/save" || message.starts_with("/save ") {
-            let filename = message.strip_prefix("/save").unwrap().trim();
-            if filename.is_empty() {
-                self.notice = "Usage: /save FILENAME".into();
-                return;
-            }
-            self.log(
-                "command",
-                serde_json::json!({"role":"user", "text":message}),
-            );
-            let mut records = vec![journal::entry("session", self.session_metadata())];
-            records.extend(self.snapshot.borrow().iter().cloned());
-            if !self.live.is_empty() {
-                records.push(self.message_record("assistant", &self.live));
-            }
-            let path = files::expand(filename);
-            match journal::save(&path, &records) {
-                Ok(()) => {
-                    self.notice = format!("History snapshot saved to {filename}");
-                }
-                Err(error) => self.notice = format!("History snapshot save failed: {error}"),
-            }
-            return;
-        }
-        if !self.connection.starts_with("CONNECTED") {
-            self.notice = "Offline; message kept in input".into();
-            self.input = message;
-            self.cursor = self.input.len();
-            return;
-        }
-
-        let attachment_label = message.strip_prefix("/attach ").map(|raw| {
-            let (path, _) = files::split_attachment(raw);
-            format!("📎 {path}")
-        });
-        let (message, attachments) = if let Some(path) = message.strip_prefix("/attach ") {
-            let (path, caption) = files::split_attachment(path);
-            match files::load(&path) {
-                Ok(file) => (caption.to_owned(), vec![file]),
-                Err(e) => {
-                    self.notice = format!("Attachment: {e}");
-                    self.input = message;
-                    self.cursor = self.input.len();
-                    return;
-                }
-            }
-        } else {
-            (message, Vec::new())
-        };
-
-        self.view_epoch += 1;
-        self.command_refresh |= message.starts_with('/');
-        let Some(i) = self.selected else {
-            return;
-        };
-        let nonce = format!(
-            "veyterm-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        self.active_runs.insert(nonce.clone());
-        // Terminal followups should steer the running turn, not inherit a
-        // channel's interrupt policy and cancel context preparation repeatedly.
-        self.request("chat.send", serde_json::json!({"sessionKey":self.sessions[i].key,"message":message,"idempotencyKey":nonce,"attachments":attachments,"queueMode":"steer"}));
-        let display = match attachment_label {
-            Some(label) if message.is_empty() => label,
-            Some(label) => format!("{label}\n{message}"),
-            None => message.clone(),
-        };
-        self.chat.push_str(&format!("\n\nuser › {display}"));
-        self.notice = "Sending…".into();
-        self.follow = true;
-        if !self.working {
-            self.live.clear();
-            self.live_run = None;
-        }
-        self.working = true;
-    }
-}
-
-fn erase_input(input: &mut String, cursor: &mut usize, word: bool) {
-    let end = *cursor;
-    let mut start = end;
-    if word {
-        while start > 0 {
-            let c = input[..start].chars().next_back().unwrap();
-            if !c.is_whitespace() {
-                break;
-            }
-            start -= c.len_utf8();
-        }
-        while start > 0 {
-            let c = input[..start].chars().next_back().unwrap();
-            if c.is_whitespace() {
-                break;
-            }
-            start -= c.len_utf8();
-        }
-    } else {
-        start = input[..end].rfind('\n').map_or(0, |i| i + 1);
-    }
-    input.drain(start..end);
-    *cursor = start;
-}
 #[cfg(test)]
 mod editing_tests {
     use super::*;
@@ -1777,29 +673,6 @@ mod editing_tests {
     }
 }
 
-fn resolve_startup_session(rows: &[Value], target: &str) -> Result<String, String> {
-    let ids: Vec<_> = rows
-        .iter()
-        .filter(|r| r["key"].as_str() == Some(target) || r["sessionId"].as_str() == Some(target))
-        .collect();
-    let matches = if ids.is_empty() {
-        rows.iter()
-            .filter(|r| field(r, &["label", "displayName", "derivedTitle", "key"]) == target)
-            .collect::<Vec<_>>()
-    } else {
-        ids
-    };
-    match matches.as_slice() {
-        [row] => row["key"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or("Session has no key".into()),
-        [] => Err(format!("Session not found: {target}")),
-        _ => Err(format!(
-            "Ambiguous session name or ID: {target}; use a unique session ID"
-        )),
-    }
-}
 #[cfg(test)]
 mod session_arg_tests {
     use super::*;
@@ -1826,16 +699,6 @@ mod session_arg_tests {
         );
         assert!(Cli::try_parse_from(["veyterm", "--demo"]).is_err());
     }
-}
-
-fn tool_call_label(data: &Value) -> String {
-    let name = data["name"].as_str().unwrap_or("tool");
-    let args = &data["args"];
-    if args.is_null() {
-        return name.to_owned();
-    }
-    let formatted = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
-    format!("{name}\n{formatted}")
 }
 
 #[cfg(test)]

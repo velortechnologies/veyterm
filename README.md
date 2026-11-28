@@ -92,3 +92,16 @@ and [overlapping turns](docs/overlapping-turns.md) for protocol details and limi
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+## Native macOS experiment
+
+The separate SwiftUI/AppKit/AVKit application shares the Rust Gateway/state core
+with the terminal client. It contains no web frontend. See
+[native macOS build and tester guide](docs/macos.md).
+
+### Local command verbosity
+
+Shell/bash calls are collapsed by default. Press **F5** to toggle local
+`noverb` / `verb`, or pass `--verbose` to start with shell commands expanded.
+This works in both CLI and the native macOS frontend, preserves full logs,
+and does not change the Gateway session verbosity.

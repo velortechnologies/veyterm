@@ -197,7 +197,8 @@ pub fn start(
                 let _ = tx.send(Update::Status("CONNECTING".into()));
                 let (mut socket, hello) = connect(&endpoint, pin.as_deref(), insecure, &token)?;
                 let _ = tx.send(Update::Status(format!(
-                    "CONNECTED · Gateway {}",
+                    "CONNECTED {} · Gateway {}",
+                    endpoint_authority(&endpoint),
                     hello["server"]["version"].as_str().unwrap_or("?")
                 )));
                 let methods = hello["features"]["methods"].as_array();
@@ -387,4 +388,24 @@ pub fn tls_config(pin: Option<&str>, insecure: bool) -> Result<rustls::ClientCon
             .with_no_client_auth()
     };
     Ok(config)
+}
+
+fn endpoint_authority(endpoint: &str) -> String {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| Some(format!("{}:{}", url.host()?, url.port_or_known_default()?)))
+        .unwrap_or_else(|| "unknown".into())
+}
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+    #[test]
+    fn status_has_host_and_port_without_credentials_or_path() {
+        assert_eq!(
+            endpoint_authority("wss://user:secret@host.test:18789/private?token=x"),
+            "host.test:18789"
+        );
+        assert_eq!(endpoint_authority("wss://host.test"), "host.test:443");
+        assert_eq!(endpoint_authority("ws://[::1]:18789"), "[::1]:18789");
+    }
 }

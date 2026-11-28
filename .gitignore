@@ -7,3 +7,10 @@
 /.ki-token
 .env
 .env.*
+
+/ki-gui
+
+# Local GUI artwork and test evidence
+/macos/assets/
+/docs/macos-*-validation.json
+/docs/macos-validation.json
