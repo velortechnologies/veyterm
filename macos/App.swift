@@ -80,6 +80,13 @@ func copyText(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboa
 
 final class Client: ObservableObject {
     @Published var composerFocusRequest = 0
+    @Published var returnToChatRequest = 0
+    func returnToChat() {
+        showingEmoji = false;choiceKind = nil
+        attachmentPanel?.cancel(nil)
+        if selected != nil {showingPicker = false}
+        returnToChatRequest += 1;composerFocusRequest += 1
+    }
     @Published var showingPicker = true
     @Published var verbose = false
     @Published var showingEmoji = false
@@ -1004,7 +1011,7 @@ struct EmojiPicker:View {
         case 125: selected = min(groups[category].count-1,selected+8)
         case 48: category = (category + (event.modifierFlags.contains(.shift) ? groups.count-1 : 1)) % groups.count;selected = 0
         case 36,76: client.insertEmoji(groups[category][selected],closePicker:true)
-        case 53: client.showingEmoji = false;client.composerFocusRequest += 1
+        case 53: client.returnToChat()
         default:return false
         }
         return true
@@ -1120,6 +1127,7 @@ struct MainView: View {
             if client.showingPicker || client.selected == nil {picker}
             else {conversation}
         }
+        .onChange(of:client.returnToChatRequest) {_,_ in find = "";findFocus = false;sessionFocus = false}
         .sheet(isPresented:Binding(get:{client.choiceKind != nil},set:{if !$0 {client.choiceKind = nil}})) {
             ChoiceSheet(client:client,kind:client.choiceKind ?? "model")
         }
@@ -1203,7 +1211,7 @@ struct MainView: View {
                 Composer(client:client).frame(minHeight:60,maxHeight:.infinity).clipShape(RoundedRectangle(cornerRadius:12))
                 HStack(spacing:12) {
                     Spacer()
-                    if client.working {Button("Stop") {client.send(["action":"cancel"])}.keyboardShortcut(.escape,modifiers:[]).help("Stop · F8 / Escape")}
+                    if client.working {Button("Stop") {client.send(["action":"cancel"])}.help("Stop · F8")}
                     Button {client.chooseAttachment()} label:{Image(systemName:"plus.circle")}.buttonStyle(.borderless).font(.title3).help("Attach · F6")
                     Button {client.showingEmoji.toggle()} label:{Image(systemName:"face.smiling")}.buttonStyle(.borderless).font(.title3).help("Emoji · F7")
                         .popover(isPresented:$client.showingEmoji,arrowEdge:.top) {EmojiPicker(client:client)}
@@ -1300,6 +1308,14 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
         return true
     }
     func handleStopKey(_ event:NSEvent)->NSEvent? {
+        if event.keyCode == 53 && event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty {
+            var owner = event.window
+            while let current = owner, clients[current.windowNumber] == nil {owner = current.sheetParent ?? current.parent}
+            if let owner, let model = clients[owner.windowNumber] {
+                if !event.isARepeat {model.returnToChat()}
+                return nil
+            }
+        }
         guard let eventWindow = event.window, let client = clients[eventWindow.windowNumber], [UInt16(120),UInt16(99),UInt16(118),UInt16(96),UInt16(97),UInt16(98),UInt16(100)].contains(event.keyCode),
               event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty,
               !client.showingPicker, client.selected != nil else {return event}
@@ -1683,10 +1699,16 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
             results["composerFocusedOnSessionOpen"] = self.window.firstResponder is InputTextView
             let stopPipe = Pipe();self.client.input = stopPipe.fileHandleForWriting
             let stopEvent = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,windowNumber:self.window.windowNumber,context:nil,characters:"\u{F70B}",charactersIgnoringModifiers:"\u{F70B}",isARepeat:false,keyCode:100)!
+            let escapeEvent = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:[],timestamp:0,windowNumber:self.window.windowNumber,context:nil,characters:"",charactersIgnoringModifiers:"",isARepeat:false,keyCode:53)!
+            self.client.choiceKind = "model";self.client.showingEmoji = true
+            let priorFocus = self.client.composerFocusRequest
+            results["escapeConsumed"] = self.handleStopKey(escapeEvent) == nil
+            results["escapeClosesAndFocusesChat"] = self.client.choiceKind == nil && !self.client.showingEmoji && self.client.composerFocusRequest > priorFocus
             results["f8Consumed"] = self.handleStopKey(stopEvent) == nil
             try? stopPipe.fileHandleForWriting.close()
             let stopData = stopPipe.fileHandleForReading.readDataToEndOfFile()
             results["f8SendsCancel"] = String(data:stopData,encoding:.utf8)?.contains("cancel") == true
+            results["escapeNeverSendsCancel"] = String(data:stopData,encoding:.utf8)?.components(separatedBy:"cancel").count == 2
             self.client.input = nil
             let mediaClient = Client()
             let mediaPipe = Pipe();mediaClient.input = mediaPipe.fileHandleForWriting
