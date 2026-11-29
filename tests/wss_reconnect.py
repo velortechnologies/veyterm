@@ -2,7 +2,9 @@
 import base64, hashlib, json, os, pathlib, pty, select, socket, ssl, struct, subprocess, tempfile, threading, time, fcntl, termios
 with tempfile.TemporaryDirectory(prefix='veyterm-wss-fault-') as tmp:
     cert=tmp+'/cert.pem'; private=tmp+'/key.pem'
-    subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',private,'-out',cert,'-days','1','-subj','/CN=localhost'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    config=tmp+'/openssl.cnf'
+    pathlib.Path(config).write_text('[req]\ndistinguished_name=dn\nx509_extensions=v3\n[dn]\n[v3]\nbasicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n')
+    subprocess.run(['openssl','req' ,'-x509','-newkey','rsa:2048','-sha256','-nodes','-keyout',private,'-out',cert,'-days','1','-subj','/CN=localhost','-config',config],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     der=ssl.PEM_cert_to_DER_cert(pathlib.Path(cert).read_text()); pin=hashlib.sha256(der).hexdigest()
     context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);context.load_cert_chain(cert,private)
     listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
@@ -69,27 +71,35 @@ with tempfile.TemporaryDirectory(prefix='veyterm-wss-fault-') as tmp:
                 finally:s.close()
         except Exception as e:failures.append(type(e).__name__+': '+str(e))
     threading.Thread(target=serve,daemon=True).start()
+    gui=os.environ.get('VEYTERM_TEST_GUI')=='1'
     master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',30,100,0,0))
-    process=subprocess.Popen([os.environ.get('VEYTERM_TEST_BINARY', str(pathlib.Path(__file__).resolve().parents[1] / 'target/release/veyterm')),f'wss://127.0.0.1:{port}','--tls-sha256',pin,'--session','veyterm-fault-test'],stdin=slave,stdout=slave,stderr=slave,env=dict(os.environ,VEYTERM_TOKEN='local-dummy-token',TERM='xterm-256color'));os.close(slave)
+    process=subprocess.Popen([os.environ.get('VEYTERM_TEST_BINARY', str(pathlib.Path(__file__).resolve().parents[1] / ('target/release/veyterm-gui-bridge' if gui else 'target/release/veyterm'))),f'wss://127.0.0.1:{port}','--tls-sha256',pin,'--session','veyterm-fault-test'],stdin=subprocess.PIPE if gui else slave,stdout=subprocess.PIPE if gui else slave,stderr=subprocess.PIPE if gui else slave,env=dict(os.environ,VEYTERM_TOKEN='local-dummy-token',TERM='xterm-256color'));os.close(slave)
     stop=threading.Event();terminal=bytearray()
+    output_fd=process.stdout.fileno() if gui else master
+    def enter(text):
+        if gui:process.stdin.write((json.dumps({'action':'send','text':text})+'\n').encode());process.stdin.flush()
+        else:os.write(master,text.encode()+b'\r')
+    def quit_client():
+        if gui:process.stdin.write(b'{"action":"quit"}\n');process.stdin.flush()
+        else:os.write(master,b'\x11')
     def drain():
         while not stop.is_set():
             try:
-                if select.select([master],[],[],.1)[0]:terminal.extend(os.read(master,65536))
+                if select.select([output_fd],[],[],.1)[0]:terminal.extend(os.read(output_fd,65536))
             except OSError:return
     threading.Thread(target=drain,daemon=True).start()
     try:
-        assert first.wait(10),('initial history missing',failures)
-        time.sleep(.3);os.write(master,b'FIRST\r')
+        assert first.wait(10),('initial history missing',failures,terminal[-5000:].decode(errors='replace'))
+        time.sleep(.3);enter('FIRST')
         assert recovered.wait(30),('heartbeat did not recover',failures,events)
-        time.sleep(.3);os.write(master,b'SECOND\r')
+        time.sleep(.3);enter('SECOND')
         assert answered.wait(10),('post-reconnect send failed',failures,events)
-        time.sleep(1);os.write(master,b'\x11');process.wait(timeout=5)
+        time.sleep(1);quit_client();process.wait(timeout=5)
         assert sum(e[1]=='message:FIRST' for e in events)==1,events
         assert sum(e[1]=='message:SECOND' for e in events)==1,events
         assert process.returncode==0,process.returncode
         assert not failures,failures
-        print(json.dumps({'result':'PASS','connections':2,'first_send_count':1,'second_send_count':1,'first_connection_pongs':'withheld','accepted_first_send_ack':'withheld','auto_replay':False,'new_message_after_reconnect':'answered','real_binary_and_pty':True}))
+        print(json.dumps({'result':'PASS','connections':2,'first_send_count':1,'second_send_count':1,'first_connection_pongs':'withheld','accepted_first_send_ack':'withheld','auto_replay':False,'new_message_after_reconnect':'answered','real_binary_and_pty':not gui,'native_gui_bridge':gui}))
     finally:
         if process.poll() is None:process.terminate();process.wait(timeout=5)
         stop.set();os.close(master);listener.close()
