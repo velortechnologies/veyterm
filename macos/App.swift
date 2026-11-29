@@ -78,6 +78,11 @@ func inline(_ text: String) -> AttributedString {
 }
 func copyText(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text,forType:.string) }
 
+// Draft changes notify only the editor, not the conversation tree.
+final class ComposerState: ObservableObject {
+    @Published var text = ""
+}
+
 final class Client: ObservableObject {
     @Published var composerFocusRequest = 0
     @Published var returnToChatRequest = 0
@@ -127,7 +132,11 @@ final class Client: ObservableObject {
         }
         return result
     }
-    @Published var composer = ""
+    let composerState = ComposerState()
+    var composer:String {
+        get {composerState.text}
+        set {if composerState.text != newValue {composerState.text = newValue}}
+    }
     @Published var working = false
     @Published var model = "default"
     @Published var thinking = "default"
@@ -201,7 +210,8 @@ final class Client: ObservableObject {
         }
         verbose = v["verbose"] as? Bool ?? false
         let title = selected.flatMap {key in sessions.first(where:{$0.id == key})?.name} ?? "Conversations"
-        window?.title = "Veyterm · " + title
+        let authority = v["authority"] as? String ?? ""
+        window?.title = ["Veyterm", authority, title].filter {!$0.isEmpty}.joined(separator:" · ")
         connection = v["connection"] as? String ?? ""; notice = v["notice"] as? String ?? ""
         working = v["working"] as? Bool ?? false
         let records = v["messages"] as? [Object] ?? []
@@ -402,6 +412,11 @@ final class InputTextView: NSTextView {
 }
 struct Composer: NSViewRepresentable {
     @ObservedObject var client: Client
+    @ObservedObject var draft: ComposerState
+    init(client:Client) {
+        self.client = client
+        self.draft = client.composerState
+    }
     class Coordinator: NSObject,NSTextViewDelegate {
         var client: Client
         init(_ client:Client) {self.client = client}
@@ -1471,6 +1486,19 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
         client.attachments = [Attachment(id:0,name:"image.png",source:"fixture:image"), Attachment(id:1,name:"video.mp4",source:"fixture:video")]
         client.downloaded = [0:imageURL,1:videoURL]
         var results:[String:Bool] = [:]
+        let draftProbe = Client()
+        var conversationNotifications = 0
+        var draftNotifications = 0
+        let conversationSubscription = draftProbe.objectWillChange.sink {conversationNotifications += 1}
+        let draftSubscription = draftProbe.composerState.objectWillChange.sink {draftNotifications += 1}
+        let coordinator = Composer.Coordinator(draftProbe)
+        let editor = InputTextView();editor.string = "Typing stays local 🙂"
+        coordinator.textDidChange(Notification(name:NSText.didChangeNotification,object:editor))
+        results["typingDoesNotInvalidateConversation"] = conversationNotifications == 0 && draftNotifications == 1 && draftProbe.composer == editor.string
+        draftProbe.composer = ""
+        results["programmaticDraftClearNotifiesEditorOnly"] = conversationNotifications == 0 && draftNotifications == 2 && draftProbe.composerState.text.isEmpty
+        conversationSubscription.cancel();draftSubscription.cancel()
+
         let emojiClient = Client();emojiClient.showingEmoji = true
         let emojiWindow = NSWindow(contentRect:NSRect(x:0,y:0,width:358,height:320),styleMask:[.titled],backing:.buffered,defer:false)
         emojiWindow.isExcludedFromWindowsMenu = true;emojiWindow.isReleasedWhenClosed = false;emojiWindow.contentView = NSHostingView(rootView:EmojiPicker(client:emojiClient));emojiWindow.orderBack(nil)

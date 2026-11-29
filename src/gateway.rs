@@ -390,7 +390,7 @@ pub fn tls_config(pin: Option<&str>, insecure: bool) -> Result<rustls::ClientCon
     Ok(config)
 }
 
-fn endpoint_authority(endpoint: &str) -> String {
+pub fn endpoint_authority(endpoint: &str) -> String {
     url::Url::parse(endpoint)
         .ok()
         .and_then(|url| Some(format!("{}:{}", url.host()?, url.port_or_known_default()?)))

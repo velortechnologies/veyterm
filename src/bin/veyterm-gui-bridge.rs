@@ -21,7 +21,7 @@ fn snapshot(app: &App) -> Value {
         })
         .collect();
     let session = app.selected.and_then(|i| app.sessions.get(i));
-    json!({"type":"state","verbose":app.verbose,"connection":app.connection,"notice":app.notice,"working":app.working,
+    json!({"type":"state","authority":gateway::endpoint_authority(&app.endpoint),"verbose":app.verbose,"connection":app.connection,"notice":app.notice,"working":app.working,
  "sessions":app.sessions.iter().map(|s|json!({"key":s.key,"name":s.name,"model":s.model})).collect::<Vec<_>>(),
  "selected":session.map(|s|&s.key),"model":session.map(|s|&s.model),
  "thinking":session.map(|s|&s.thinking),"reasoning":session.map(|s|&s.reasoning),
