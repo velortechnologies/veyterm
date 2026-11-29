@@ -1133,7 +1133,6 @@ struct MainView: View {
     @State private var follow = true
     @State private var unread = false
     @State private var atBottom = true
-    @FocusState private var sessionFocus:Bool
     @FocusState private var findFocus:Bool
     var options:[String] { Array(Set([client.model]+client.models)).sorted() }
     var filtered:[SessionRow] {client.sessions.filter {search.isEmpty || ($0.name+" "+$0.id).localizedCaseInsensitiveContains(search)}}
@@ -1142,7 +1141,7 @@ struct MainView: View {
             if client.showingPicker || client.selected == nil {picker}
             else {conversation}
         }
-        .onChange(of:client.returnToChatRequest) {_,_ in find = "";findFocus = false;sessionFocus = false}
+        .onChange(of:client.returnToChatRequest) {_,_ in find = "";findFocus = false}
         .sheet(isPresented:Binding(get:{client.choiceKind != nil},set:{if !$0 {client.choiceKind = nil}})) {
             ChoiceSheet(client:client,kind:client.choiceKind ?? "model")
         }
@@ -1153,7 +1152,6 @@ struct MainView: View {
         }
         .background {
             HStack {
-                Button("") {client.showingPicker = true;sessionFocus = true}.keyboardShortcut("k",modifiers:.command)
                 Button("") {findFocus = true}.keyboardShortcut("f",modifiers:.command)
             }.hidden()
         }
@@ -1183,7 +1181,6 @@ struct MainView: View {
     var conversation:some View {
         VStack(spacing:0) {
             HStack(spacing:12) {
-                Button {client.showingPicker = true} label:{Image(systemName:"chevron.left")}.buttonStyle(.borderless).help("Conversations · ⌘K")
                 Avatar(image:client.agentAvatar,user:false,size:38)
                 VStack(alignment:.leading,spacing:3) {
                     Text(client.sessions.first(where:{$0.id == client.selected})?.name ?? "Conversation").font(.headline).lineLimit(1)
