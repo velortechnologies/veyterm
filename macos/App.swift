@@ -1,4 +1,7 @@
 import AppKit
+import Security
+import LocalAuthentication
+import CryptoKit
 import SwiftUI
 import AVKit
 import UniformTypeIdentifiers
@@ -21,8 +24,15 @@ func tableCells(_ line: String) -> [String] {
         .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\u{1F}", with: "|") }
 }
 func blocks(_ text: String) -> [MarkdownBlock] {
-    let lines = text.components(separatedBy: "\n")
+    let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
     var result: [MarkdownBlock] = []; var i = 0
+    // One selection range across prose, including blank lines between paragraphs.
+    var prose: Range<Int>?
+    func flushProse() {
+        guard let range = prose else { return }
+        result.append(.text(lines[range].joined(separator: "\n")))
+        prose = nil
+    }
     while i < lines.count {
         let line = lines[i]
         if line.trimmingCharacters(in: .whitespaces).isEmpty { i += 1; continue }
@@ -30,7 +40,7 @@ func blocks(_ text: String) -> [MarkdownBlock] {
             let language = String(line.dropFirst(3)); i += 1; var code: [String] = []
             while i < lines.count && !lines[i].hasPrefix("```") { code.append(lines[i]); i += 1 }
             if i < lines.count { i += 1 }
-            result.append(.code(code.joined(separator: "\n"), language)); continue
+            flushProse(); result.append(.code(code.joined(separator: "\n"), language)); continue
         }
         if i + 1 < lines.count && line.contains("|") {
             let divider = tableCells(lines[i+1])
@@ -40,23 +50,25 @@ func blocks(_ text: String) -> [MarkdownBlock] {
             }) {
                 var rows = [tableCells(line)]; i += 2
                 while i < lines.count && lines[i].contains("|") && !lines[i].isEmpty { rows.append(tableCells(lines[i])); i += 1 }
-                result.append(.table(rows)); continue
+                flushProse(); result.append(.table(rows)); continue
             }
         }
         if line.hasPrefix("#") {
             let n = line.prefix(while: { $0 == "#" }).count
             if n <= 6 && line.dropFirst(n).hasPrefix(" ") {
-                result.append(.heading(String(line.dropFirst(n+1)), n)); i += 1; continue
+                flushProse(); result.append(.heading(String(line.dropFirst(n+1)), n)); i += 1; continue
             }
         }
         if line.hasPrefix("⚙ ") {
             var tool = [line]; i += 1
             while i < lines.count && !lines[i].isEmpty { tool.append(lines[i]); i += 1 }
-            result.append(.tool(tool.joined(separator: "\n"))); continue
+            flushProse(); result.append(.tool(tool.joined(separator: "\n"))); continue
         }
-        if line.hasPrefix("> ") { result.append(.quote(String(line.dropFirst(2)))); i += 1; continue }
-        result.append(.text(line)); i += 1
+        if line.hasPrefix("> ") { flushProse(); result.append(.quote(String(line.dropFirst(2)))); i += 1; continue }
+        prose = (prose?.lowerBound ?? i)..<(i + 1)
+        i += 1
     }
+    flushProse()
     return result
 }
 func inline(_ text: String) -> AttributedString {
@@ -81,6 +93,164 @@ func copyText(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboa
 // Draft changes notify only the editor, not the conversation tree.
 final class ComposerState: ObservableObject {
     @Published var text = ""
+}
+
+// Only persist recognized connection options, never the process environment.
+struct GatewayProfile {
+    var host = "", pin = ""
+    var options:[String] = []
+    static let key = "lastGatewayArguments"
+
+    init() {}
+    init?(_ args:[String]) {
+        var rest = args[...]
+        while let arg = rest.popFirst() {
+            if arg == "--verbose" {options.append(arg);continue}
+            if !arg.hasPrefix("-") {
+                guard host.isEmpty else {return nil}
+                host = arg
+                continue
+            }
+            let parts = arg.split(separator:"=",maxSplits:1,omittingEmptySubsequences:false)
+            guard var flag = parts.first.map(String.init) else {return nil}
+            let value:String
+            if arg.hasPrefix("-s") || arg.hasPrefix("-l") {
+                flag = String(arg.prefix(2))
+                var suffix = String(arg.dropFirst(2))
+                if suffix.hasPrefix("=") {suffix.removeFirst()}
+                guard let v = arg.count == 2 ? rest.popFirst() : suffix else {return nil}
+                value = v
+            } else if parts.count == 2 {value = String(parts[1])}
+            else if let v = rest.popFirst() {value = v}
+            else {return nil}
+            switch flag {
+            case "--tls-sha256": pin = value
+            case "-s","--session": options += ["--session",value]
+            case "--agent-avatar","--user-avatar","-l","--log":
+                let path = URL(fileURLWithPath:(value as NSString).expandingTildeInPath).standardizedFileURL.path
+                options += [flag == "-l" ? "--log" : flag,path]
+            default: return nil // Never silently restore --tls-insecure.
+            }
+        }
+        guard !host.isEmpty else {return nil}
+    }
+
+    var arguments:[String] { [host] + (pin.isEmpty ? [] : ["--tls-sha256",pin]) + options }
+
+    static func last(_ defaults:UserDefaults = .standard)->GatewayProfile {
+        if let args = defaults.stringArray(forKey:key), let profile = GatewayProfile(args) {return profile}
+        var profile = GatewayProfile()
+        profile.host = defaults.string(forKey:"gateway") ?? ""
+        profile.pin = defaults.string(forKey:"tlsPin") ?? ""
+        return profile
+    }
+
+    // Ad-hoc builds lack the entitlement for the data protection Keychain.
+    // The device-bound private key is usable only with user presence.
+    private struct Envelope:Codable {
+        let wrappedKey:Data
+        let ephemeralPublic:Data
+        let ciphertext:Data
+    }
+    private var binding:Data {
+        Data(("veyterm.gateway.v1:" + String(host.utf8.count) + ":" + host + pin).utf8)
+    }
+    private func tokenURL() throws -> URL {
+        let directory = try FileManager.default.url(for:.applicationSupportDirectory,
+            in:.userDomainMask,appropriateFor:nil,create:true)
+            .appendingPathComponent("Veyterm/Credentials",isDirectory:true)
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true,
+            attributes:[.posixPermissions:0o700])
+        let name = SHA256.hash(data:binding).map {String(format:"%02x",$0)}.joined()
+        return directory.appendingPathComponent(name + ".sealed")
+    }
+    private func derive(_ secret:SharedSecret)->SymmetricKey {
+        secret.hkdfDerivedSymmetricKey(using:SHA256.self,salt:binding,
+            sharedInfo:Data("Veyterm token v1".utf8),outputByteCount:32)
+    }
+    func savedToken() async throws -> String? {
+        let url = try tokenURL()
+        guard FileManager.default.fileExists(atPath:url.path) else {return nil}
+        let info = binding
+        return try await Task.detached {
+            let envelope = try JSONDecoder().decode(Envelope.self,from:Data(contentsOf:url))
+            let context = LAContext()
+            context.localizedReason = "Connect to the saved Veyterm Gateway"
+            let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(
+                dataRepresentation:envelope.wrappedKey,authenticationContext:context)
+            let peer = try P256.KeyAgreement.PublicKey(rawRepresentation:envelope.ephemeralPublic)
+            let box = try AES.GCM.SealedBox(combined:envelope.ciphertext)
+            // This is the only operation that requests authentication.
+            let shared = try key.sharedSecretFromKeyAgreement(with:peer)
+            let data = try AES.GCM.open(box,using:derive(shared),authenticating:info)
+            return String(data:data,encoding:.utf8)
+        }.value
+    }
+    func saveToken(_ token:String) throws {
+        guard let acl = SecAccessControlCreateWithFlags(nil,kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                [.privateKeyUsage,.userPresence],nil) else {throw CocoaError(.featureUnsupported)}
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl:acl)
+        let ephemeral = P256.KeyAgreement.PrivateKey()
+        let shared = try ephemeral.sharedSecretFromKeyAgreement(with:key.publicKey)
+        let box = try AES.GCM.seal(Data(token.utf8),using:derive(shared),authenticating:binding)
+        guard let ciphertext = box.combined else {throw CocoaError(.fileWriteUnknown)}
+        let envelope = Envelope(wrappedKey:key.dataRepresentation,
+            ephemeralPublic:ephemeral.publicKey.rawRepresentation,ciphertext:ciphertext)
+        try JSONEncoder().encode(envelope).write(to:tokenURL(),options:.atomic)
+    }
+
+    func automaticToken(manual:Bool) async throws -> String? {
+        guard !manual, !host.isEmpty, !host.hasPrefix("-"),
+              let token = try await savedToken(), !token.isEmpty else {return nil}
+        return token
+    }
+
+    @MainActor static func prompt(token:inout String, restored:inout Bool) async throws -> GatewayProfile? {
+        let previous = last()
+        let alert = NSAlert()
+        alert.messageText = "Connect to Gateway"
+        alert.informativeText = "Leave Token empty to unlock the saved token."
+        alert.addButton(withTitle:"Connect");alert.addButton(withTitle:"Cancel")
+        let form = NSView(frame:NSRect(x:0,y:0,width:440,height:104))
+        let host = NSTextField(string:previous.host)
+        let secret = NSSecureTextField(frame:.zero)
+        if !previous.host.isEmpty, let url = try? previous.tokenURL(),
+           FileManager.default.fileExists(atPath:url.path) {
+            secret.placeholderString = "••••••••"
+            alert.informativeText = "Connect to unlock the saved token, or enter a new one."
+        } else {secret.placeholderString = "Saved or new token"}
+        let pin = NSTextField(string:previous.pin)
+        pin.placeholderString = "Optional SHA-256 fingerprint"
+        host.placeholderString = "host:port"
+        for (index,field) in [host,secret,pin].enumerated() {
+            let label = NSTextField(labelWithString:["Gateway","Token","TLS pin"][index])
+            let y = CGFloat(74 - index * 36)
+            label.frame = NSRect(x:0,y:y+4,width:72,height:20)
+            field.frame = NSRect(x:76,y:y,width:364,height:26)
+            field.usesSingleLineMode = true
+            field.setAccessibilityLabel(label.stringValue)
+            form.addSubview(label);form.addSubview(field)
+        }
+        pin.font = .monospacedSystemFont(ofSize:11,weight:.regular)
+        alert.accessoryView = form
+        alert.window.initialFirstResponder = previous.host.isEmpty ? host : secret
+        while alert.runModal() == .alertFirstButtonReturn {
+            var profile = previous
+            profile.host = host.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+            profile.pin = pin.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !profile.host.isEmpty, !profile.host.hasPrefix("-") else {
+                alert.informativeText = "Enter a Gateway address.";continue
+            }
+            if profile.host != previous.host || profile.pin != previous.pin {profile.options = []}
+            restored = secret.stringValue.isEmpty
+            token = restored ? (try await profile.savedToken() ?? "") : secret.stringValue
+            if !token.isEmpty {return profile}
+            secret.placeholderString = "Enter token"
+            alert.informativeText = "No saved token for this Gateway and fingerprint. Enter a token."
+            alert.window.initialFirstResponder = secret
+        }
+        return nil
+    }
 }
 
 final class Client: ObservableObject {
@@ -159,6 +329,7 @@ final class Client: ObservableObject {
     var temporaryPastes: [URL] = []
     var closing = false
     var window: NSWindow?
+    var onConnected:(()->Void)?
     func start(arguments: [String], environment: [String:String]) {
         let p = Process()
         p.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/veyterm-gui-bridge")
@@ -213,6 +384,10 @@ final class Client: ObservableObject {
         let authority = v["authority"] as? String ?? ""
         window?.title = ["Veyterm", authority, title].filter {!$0.isEmpty}.joined(separator:" · ")
         connection = v["connection"] as? String ?? ""; notice = v["notice"] as? String ?? ""
+        if connection.hasPrefix("CONNECTED "), let callback = onConnected {
+            onConnected = nil
+            callback()
+        }
         working = v["working"] as? Bool ?? false
         let records = v["messages"] as? [Object] ?? []
         // History lacks live run IDs. Match each prior bubble at most once,
@@ -1125,6 +1300,49 @@ struct ChatContentHeight:PreferenceKey {
     static var defaultValue:CGFloat = 0
     static func reduce(value:inout CGFloat,nextValue:()->CGFloat) {value = max(value,nextValue())}
 }
+enum ChatShortcut: UInt16, CaseIterable {
+    case model = 120, think = 99, reasoning = 118, verbose = 96, attach = 97, emoji = 98, stop = 100
+
+    var title:String {
+        switch self {
+        case .model: "F2 Model"
+        case .think: "F3 Think"
+        case .reasoning: "F4 Reas"
+        case .verbose: "F5 Verbose"
+        case .attach: "F6 Attach"
+        case .emoji: "F7 Emoji"
+        case .stop: "F8 Stop"
+        }
+    }
+
+    func perform(_ client:Client) {
+        switch self {
+        case .model: client.openChoice("model")
+        case .think: client.openChoice("thinking")
+        case .reasoning: client.send(["action":"cycleReasoning"])
+        case .verbose: client.toggleVerbose()
+        case .attach: client.chooseAttachment()
+        case .emoji: client.showingEmoji.toggle()
+        case .stop: if client.working {client.send(["action":"cancel"])}
+        }
+    }
+}
+
+struct ShortcutBar: View {
+    @ObservedObject var client:Client
+    var body:some View {
+        HStack(spacing:6) {
+            ForEach(ChatShortcut.allCases,id:\.self) { shortcut in
+                Button(shortcut.title) {shortcut.perform(client)}
+                    .disabled(shortcut == .stop && !client.working)
+            }
+        }
+        .buttonStyle(.bordered).controlSize(.small).font(.system(size:11))
+        .disabled(client.showingPicker || client.selected == nil || client.choiceKind != nil)
+        .frame(maxWidth:.infinity,alignment:.center)
+    }
+}
+
 struct MainView: View {
     @ObservedObject var client:Client
     @State private var search = ""
@@ -1231,8 +1449,7 @@ struct MainView: View {
                         .buttonStyle(.borderedProminent).clipShape(Circle()).help("Send")
                         .disabled(!client.connection.hasPrefix("CONNECTED"))
                 }
-                Text("F2 Model   F3 Think   F4 Reas   F5 Verbose   F6 Attach   F7 Emoji   F8 Stop")
-                    .font(.system(size:11)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.center)
+                ShortcutBar(client:client)
             }.padding(.horizontal,22).padding(.vertical,12).frame(minHeight:220,idealHeight:260)
                 .background(InitialComposerSize(client:client))
             }
@@ -1240,7 +1457,8 @@ struct MainView: View {
     }
 }
 final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,NSMenuItemValidation {
-    let client = Client()
+    var client = Client()
+    var returningToLogin = false
     var window:NSWindow!
     var stopMonitor:Any?
     var clients:[Int:Client] = [:]
@@ -1265,7 +1483,22 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
         w.makeKeyAndOrderFront(nil);rebuildWindowMenu()
         return w
     }
+    @objc func disconnect(_ sender:Any?) {
+        guard !returningToLogin, !chatWindows.isEmpty else {return}
+        returningToLogin = true
+        for w in chatWindows {w.close()}
+        launchArguments.removeAll()
+        launchEnvironment.removeAll()
+        window = nil
+        client = Client()
+        Task { @MainActor in
+            defer {self.returningToLogin = false}
+            do {try await self.finishLaunch(manual:true)}
+            catch {NSApp.terminate(nil)}
+        }
+    }
     @objc func newWindow(_ sender:Any?) {
+        guard !chatWindows.isEmpty, !returningToLogin else {return}
         let model = Client();model.agentAvatar = client.agentAvatar;model.userAvatar = client.userAvatar
         createWindow(model)
         if !testing {model.start(arguments:Self.pickerArguments(launchArguments),environment:launchEnvironment)}
@@ -1293,7 +1526,7 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
     func windowWillClose(_ notification:Notification) {
         guard let w = notification.object as? NSWindow, let model = clients.removeValue(forKey:w.windowNumber) else {return}
         chatWindows.removeAll {$0 === w};model.close();w.contentView = nil;rebuildWindowMenu()
-        if chatWindows.isEmpty && !testing {NSApp.terminate(nil)}
+        if chatWindows.isEmpty && !returningToLogin && !testing {NSApp.terminate(nil)}
     }
     func windowDidBecomeKey(_ notification:Notification) {rebuildWindowMenu()}
     func rebuildWindowMenu() {
@@ -1316,6 +1549,9 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
             if item.action == #selector(cycleReasoning(_:)) {item.title = "Reasoning: " + model.reasoning}
             return model.selected != nil && !model.showingPicker && model.choiceKind == nil
         }
+        if item.action == #selector(disconnect(_:)) || item.action == #selector(newWindow(_:)) {
+            return !returningToLogin && !chatWindows.isEmpty
+        }
         if item.action == #selector(closeWindow(_:)) {return NSApp.keyWindow != nil}
         return true
     }
@@ -1328,21 +1564,11 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
                 return nil
             }
         }
-        guard let eventWindow = event.window, let client = clients[eventWindow.windowNumber], [UInt16(120),UInt16(99),UInt16(118),UInt16(96),UInt16(97),UInt16(98),UInt16(100)].contains(event.keyCode),
+        guard let eventWindow = event.window, let client = clients[eventWindow.windowNumber],
+              let shortcut = ChatShortcut(rawValue:event.keyCode),
               event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty,
-              !client.showingPicker, client.selected != nil else {return event}
-        guard client.choiceKind == nil else {return event}
-        if !event.isARepeat {
-            switch event.keyCode {
-            case 120: client.openChoice("model")
-            case 99: client.openChoice("thinking")
-            case 118: client.send(["action":"cycleReasoning"])
-            case 96: client.toggleVerbose()
-            case 97: client.chooseAttachment()
-            case 98: client.showingEmoji.toggle()
-            default: if client.working {client.send(["action":"cancel"])}
-            }
-        }
+              !client.showingPicker, client.selected != nil, client.choiceKind == nil else {return event}
+        if !event.isARepeat {shortcut.perform(client)}
         return nil
     }
     func applicationDidFinishLaunching(_ notification:Notification) {
@@ -1363,6 +1589,7 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
         action("Reasoning",#selector(cycleReasoning(_:)))
         action("Save Transcript…",#selector(saveTranscript(_:)))
         appMenu.addItem(NSMenuItem.separator())
+        action("Disconnect",#selector(disconnect(_:)))
         appMenu.addItem(withTitle:"Quit Veyterm",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         let editItem = NSMenuItem();menu.addItem(editItem);let edit = NSMenu(title:"Edit");editItem.submenu = edit
         edit.addItem(withTitle:"Undo",action:Selector(("undo:")),keyEquivalent:"z")
@@ -1373,10 +1600,32 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
         let windowsItem = NSMenuItem(title:"Window",action:nil,keyEquivalent:"");menu.addItem(windowsItem)
         windowsItem.submenu = windowMenu;windowMenu.delegate = self
         NSApp.mainMenu = menu;NSApp.windowsMenu = windowMenu
-        window = createWindow(client)
         stopMonitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self] event in self?.handleStopKey(event) }
         NSApp.activate(ignoringOtherApps:true)
-        var args = Array(CommandLine.arguments.dropFirst())
+        let manual = NSEvent.modifierFlags.contains(.shift)
+        Task { @MainActor in
+            do {try await self.finishLaunch(manual:manual)}
+            catch {NSApp.terminate(nil)}
+        }
+    }
+
+    @MainActor private func finishLaunch(manual:Bool) async throws {
+        var restored = false
+        var args = returningToLogin ? [] : Array(CommandLine.arguments.dropFirst())
+        var token = returningToLogin ? "" : (ProcessInfo.processInfo.environment["VEYTERM_TOKEN"] ?? "")
+        if args.isEmpty {
+            let previous = GatewayProfile.last()
+            if let stored = try await previous.automaticToken(manual:manual) {
+                restored = true
+                args = previous.arguments
+                token = stored
+            } else {
+                guard let profile = try await GatewayProfile.prompt(token:&token,restored:&restored) else {NSApp.terminate(nil);return}
+                args = profile.arguments
+            }
+        }
+        // Do not mount the picker or focus its search field behind a login dialog.
+        window = createWindow(client)
         if args.first == "--link-cursor-test" {
             let view = LinkTextView(frame:NSRect(x:0,y:0,width:140,height:300))
             view.textContainerInset = .zero;view.textContainer?.lineFragmentPadding = 0
@@ -1402,28 +1651,32 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
             DispatchQueue.main.asyncAfter(deadline:.now()+0.2) {self.window.performClose(nil)}
             return
         }
+        var env = ProcessInfo.processInfo.environment
+        if let profile = GatewayProfile(args) {
+            if token.isEmpty {
+                token = try await profile.savedToken() ?? ""
+                restored = !token.isEmpty
+            }
+            if !token.isEmpty {
+                env["VEYTERM_TOKEN"] = token
+                client.onConnected = { [token, restored] in
+                    UserDefaults.standard.set(profile.arguments,forKey:GatewayProfile.key)
+                    guard !restored else {return}
+                    do {try profile.saveToken(token)} catch {
+                        let alert = NSAlert()
+                        alert.messageText = "Connected, but the token could not be saved."
+                        alert.informativeText = error.localizedDescription
+                        alert.runModal()
+                    }
+                }
+            }
+        }
         func avatarPath(_ flag:String)->String? {
             if let i = args.firstIndex(of:flag), i+1 < args.count {return args[i+1]}
             return args.first(where:{$0.hasPrefix(flag+"=")}).map{String($0.dropFirst(flag.count+1))}
         }
         if let path = avatarPath("--agent-avatar") {client.agentAvatar = NSImage(contentsOfFile:(path as NSString).expandingTildeInPath)}
         if let path = avatarPath("--user-avatar") {client.userAvatar = NSImage(contentsOfFile:(path as NSString).expandingTildeInPath)}
-        var env = ProcessInfo.processInfo.environment
-        if args.isEmpty {
-            let alert = NSAlert();alert.messageText = "Connect to Gateway"
-            alert.informativeText = "Same Gateway, token and certificate fingerprint as the CLI. Token is not saved."
-            alert.addButton(withTitle:"Connect");alert.addButton(withTitle:"Cancel")
-            let stack = NSStackView();stack.orientation = .vertical;stack.spacing = 8
-            let host = NSTextField(string:UserDefaults.standard.string(forKey:"gateway") ?? "");host.placeholderString = "Gateway host:port"
-            let token = NSSecureTextField(string:env["VEYTERM_TOKEN"] ?? "");token.placeholderString = "Token"
-            let pin = NSTextField(string:UserDefaults.standard.string(forKey:"tlsPin") ?? "");pin.placeholderString = "TLS SHA-256 fingerprint (optional)"
-            for v in [host,token,pin] {stack.addArrangedSubview(v)}
-            stack.frame = NSRect(x:0,y:0,width:460,height:100);alert.accessoryView = stack
-            guard alert.runModal() == .alertFirstButtonReturn, !host.stringValue.isEmpty else {NSApp.terminate(nil);return}
-            args = [host.stringValue];if !pin.stringValue.isEmpty {args += ["--tls-sha256",pin.stringValue]}
-            env["VEYTERM_TOKEN"] = token.stringValue
-            UserDefaults.standard.set(host.stringValue,forKey:"gateway");UserDefaults.standard.set(pin.stringValue,forKey:"tlsPin")
-        }
         launchArguments = args;launchEnvironment = env
         client.start(arguments:args,environment:env)
     }
@@ -1644,6 +1897,12 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
         let testPlayer = AVPlayer(url:videoURL)
         testPlayer.play()
 
+        let prose = "First line\nSecond **line**\n\nLast line"
+        let mixed = blocks(prose + "\n# Heading\nAfter")
+        results["multilineSelection"] = mixed.count == 3 && {
+            guard case .text(let body) = mixed[0], case .heading = mixed[1], case .text("After") = mixed[2] else {return false}
+            return body == prose && String(inline(body).characters) == "First line\nSecond line\n\nLast line"
+        }()
         results["table"] = blocks(fixture).contains {if case .table(let r) = $0 {return r.count == 3};return false}
         results["code"] = blocks(fixture).contains {if case .code(let s,_) = $0 {return s.contains("native")};return false}
         results["links"] = inline("https://example.com").runs.contains {$0.link != nil}
@@ -1898,7 +2157,7 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
             }
         }
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {!returningToLogin}
     func applicationWillTerminate(_ notification:Notification) {if let stopMonitor {NSEvent.removeMonitor(stopMonitor)};for model in Array(clients.values) {model.close()};launchEnvironment.removeAll()}
 }
 let app = NSApplication.shared

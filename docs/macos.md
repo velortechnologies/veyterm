@@ -13,7 +13,23 @@ target/macos/Veyterm.app/Contents/MacOS/veyterm-macos HOST --tls-sha256 PIN
 ```
 
 Pass credentials through `VEYTERM_TOKEN`, not command-line arguments. Finder
-launch offers a connection dialog; the token is not persisted. The bundle is
+launch connects automatically using the last successful GUI profile (including
+launches with arguments) and its saved token. Hold Shift at startup to edit
+the profile or replace a token. Veyterm → Disconnect closes all chat windows
+and returns to the last saved login without replaying launch arguments.
+Dots indicate a saved token; Connect unlocks it for the matching gateway and pin. Leave the masked field blank to unlock a saved
+token. Only successful connections update the profile and credentials.
+For the ad-hoc Apple Silicon build, sign in once with an explicit token after
+upgrading. Legacy login Keychain entries are neither read nor removed.
+Each endpoint and TLS pin has its own AES-GCM envelope in
+`~/Library/Application Support/Veyterm/Credentials/`. The ECDH private key
+is wrapped by the Secure Enclave and requires user presence for decryption
+(Touch ID or system fallback). There is no separate password preflight.
+Cancelling stops launch. Explicit tokens and restored sessions do not
+require a second unlock. To recover after moving Macs, supply a new token.
+The same profile restores startup session, avatars, verbose mode and any
+explicit activity log path. Changing endpoint or pin drops these options.
+Insecure TLS launches do not read or update this profile or credential store. The bundle is
 ad-hoc signed, not notarized. Rust builds use release; Swift uses optimization.
 Optional local icon: `macos/assets/veyterm.png` (ignored by Git).
 Use `--agent-avatar PATH` and `--user-avatar PATH` for local avatar images.
