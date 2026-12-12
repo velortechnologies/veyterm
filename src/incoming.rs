@@ -71,6 +71,25 @@ pub fn save_in(
     pin: Option<&str>,
     directory: &std::path::Path,
 ) -> Result<String, String> {
+    save_authenticated(
+        file,
+        endpoint,
+        insecure,
+        pin,
+        directory,
+        std::env::var("VEYTERM_TOKEN").ok().as_deref(),
+        false,
+    )
+}
+pub(crate) fn save_authenticated(
+    file: &File,
+    endpoint: &str,
+    insecure: bool,
+    pin: Option<&str>,
+    directory: &std::path::Path,
+    token: Option<&str>,
+    automatic: bool,
+) -> Result<String, String> {
     use std::io::Write;
     let mut base = url::Url::parse(endpoint).map_err(|e| e.to_string())?;
     base.set_scheme("https").map_err(|_| "invalid scheme")?;
@@ -79,6 +98,9 @@ pub fn save_in(
         return Err("Only HTTPS downloads are supported".into());
     }
     let same_origin = url.origin() == base.origin();
+    if automatic && (!same_origin || !url.path().starts_with("/api/chat/media/")) {
+        return Err("Manual download required".into());
+    }
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .use_preconfigured_tls(
@@ -92,7 +114,7 @@ pub fn save_in(
         .build()
         .map_err(|e| e.to_string())?;
     let mut request = client.get(url);
-    if same_origin && let Ok(token) = std::env::var("VEYTERM_TOKEN") {
+    if same_origin && let Some(token) = token {
         request = request.bearer_auth(token);
     }
     let response = request
@@ -123,6 +145,8 @@ pub fn save_in(
             "video/quicktime" => ".mov",
             "video/webm" => ".webm",
             "audio/mpeg" => ".mp3",
+            "audio/mp4" | "audio/m4a" | "audio/x-m4a" => ".m4a",
+            "audio/aac" => ".aac",
             "audio/wav" => ".wav",
             "application/pdf" => ".pdf",
             _ => "",
@@ -154,11 +178,16 @@ pub fn save_in(
     }
     let (path, mut output) = chosen.ok_or("No unused filename")?;
     use std::io::Read;
-    const LIMIT: u64 = 512 * 1024 * 1024;
-    if std::io::copy(&mut response.take(LIMIT + 1), &mut output)
+    let limit = if automatic { 16 } else { 512 } * 1024 * 1024;
+    if automatic && response.content_length().is_some_and(|size| size > limit) {
+        drop(output);
+        let _ = std::fs::remove_file(&path);
+        return Err("Manual download required".into());
+    }
+    if std::io::copy(&mut response.take(limit + 1), &mut output)
         .and_then(|size| {
-            if size > LIMIT {
-                Err(std::io::Error::other("media exceeds 512 MiB"))
+            if size > limit {
+                Err(std::io::Error::other("media exceeds download limit"))
             } else {
                 Ok(size)
             }

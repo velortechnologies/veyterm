@@ -77,6 +77,7 @@ pub fn load(raw: &str) -> io::Result<Value> {
     let mime = mime_guess::from_path(&p)
         .first_or_octet_stream()
         .to_string();
+    let mime = if mime == "audio/m4a" { "audio/mp4" } else { &mime };
     Ok(
         json!({"fileName":p.file_name().and_then(|v|v.to_str()).unwrap_or("file"),"mimeType":mime,"content":base64::engine::general_purpose::STANDARD.encode(&data),"sizeBytes":data.len(),"origin":"file"}),
     )

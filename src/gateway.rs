@@ -48,7 +48,11 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
 fn identity() -> Result<SigningKey> {
     use std::os::unix::fs::OpenOptionsExt;
     let home = std::env::var("HOME")?;
-    let dir = PathBuf::from(home).join(".config/veyterm");
+    let dir = PathBuf::from(home).join(if cfg!(target_os = "ios") {
+        "Library/Application Support/veyterm"
+    } else {
+        ".config/veyterm"
+    });
     fs::create_dir_all(&dir)?;
     let path = dir.join("device.key");
     if !path.exists() {
@@ -180,21 +184,38 @@ pub fn start(
     tx: Sender<Update>,
     commands: std::sync::mpsc::Receiver<Request>,
 ) {
+    start_authenticated(
+        endpoint,
+        pin,
+        insecure,
+        tx,
+        commands,
+        std::env::var("VEYTERM_TOKEN").unwrap_or_default(),
+    );
+}
+
+pub(crate) fn start_authenticated(
+    endpoint: String,
+    pin: Option<String>,
+    insecure: bool,
+    tx: Sender<Update>,
+    commands: std::sync::mpsc::Receiver<Request>,
+    token: String,
+) {
     std::thread::spawn(move || {
-        let token = match std::env::var("VEYTERM_TOKEN") {
-            Ok(t) if !t.is_empty() => t,
-            _ => {
-                let _ = tx.send(Update::Error(
-                    "Set VEYTERM_TOKEN in your shell, then restart veyterm".into(),
-                ));
-                return;
-            }
-        };
+        if token.is_empty() {
+            let _ = tx.send(Update::Error(
+                "Set VEYTERM_TOKEN in your shell, then restart veyterm".into(),
+            ));
+            return;
+        }
         loop {
             let mut pending: std::collections::HashMap<String, (Request, Instant)> =
                 Default::default();
             let result: Result<()> = (|| {
-                let _ = tx.send(Update::Status("CONNECTING".into()));
+                if tx.send(Update::Status("CONNECTING".into())).is_err() {
+                    return Ok(());
+                }
                 let (mut socket, hello) = connect(&endpoint, pin.as_deref(), insecure, &token)?;
                 let _ = tx.send(Update::Status(format!(
                     "CONNECTED {} · Gateway {}",
@@ -227,7 +248,14 @@ pub fn start(
                     {
                         return Err("Gateway request acknowledgment timed out".into());
                     }
-                    let mut requests: Vec<_> = commands.try_iter().collect();
+                    let mut requests = Vec::new();
+                    loop {
+                        match commands.try_recv() {
+                            Ok(request) => requests.push(request),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(_) => return Ok(()),
+                        }
+                    }
                     if refresh.elapsed() >= Duration::from_secs(30) {
                         requests.push(Request::background("sessions.list",
                         json!({"limit":200,"excludeSubagents":true,"includeDerivedTitles":true})));

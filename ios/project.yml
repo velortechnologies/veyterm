@@ -1,0 +1,49 @@
+name: Veyterm
+options:
+  deploymentTarget:
+    iOS: "18.0"
+targets:
+  Veyterm:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.veyterm
+        MARKETING_VERSION: 0.1.5
+        CURRENT_PROJECT_VERSION: 6
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridge.h
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Record voice messages you choose to send in this chat.
+        INFOPLIST_KEY_NSFaceIDUsageDescription: Unlock your Veyterm connection and private conversations.
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your OpenClaw Gateway on the local network.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(SRCROOT)/../target/aarch64-apple-ios/release"
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(SRCROOT)/../target/aarch64-apple-ios-sim/release"
+        OTHER_LDFLAGS: "-lveyterm -framework Security -framework CoreFoundation -framework SystemConfiguration"
+        "CODE_SIGN_STYLE[sdk=iphoneos*]": Manual
+        "CODE_SIGN_IDENTITY[sdk=iphoneos*]": Apple Distribution
+  VeytermUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Veyterm
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.veyterm.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Veyterm
+        SWIFT_VERSION: "5.0"
+schemes:
+  Veyterm:
+    build:
+      targets:
+        Veyterm: all
+    test:
+      targets:
+        - VeytermUITests
