@@ -31,9 +31,9 @@ The same profile restores startup session, avatars, verbose mode and any
 explicit activity log path. Changing endpoint or pin drops these options.
 Insecure TLS launches do not read or update this profile or credential store. The bundle is
 ad-hoc signed, not notarized. Rust builds use release; Swift uses optimization.
-Optional local icon: `macos/assets/veyterm.png` (ignored by Git).
+The build generates `Veyterm.icns` from the tracked `macos/assets/veyterm.png`.
 Use `--agent-avatar PATH` and `--user-avatar PATH` for local avatar images.
-Local launchers, credentials, artwork and generated test reports are not tracked.
+Local launchers, credentials and generated test reports are not tracked.
 
 ## Interface
 

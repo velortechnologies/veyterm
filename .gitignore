@@ -10,7 +10,6 @@
 
 /ki-gui
 
-# Local GUI artwork and test evidence
-/macos/assets/
+# Local GUI test evidence
 /docs/macos-*-validation.json
 /docs/macos-validation.json

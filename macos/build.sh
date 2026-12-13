@@ -5,7 +5,7 @@ cargo build --release --locked --bin veyterm
 cargo build --release --locked --no-default-features --bin veyterm-gui-bridge
 app="$PWD/target/macos/Veyterm.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-# Optional local artwork is intentionally not stored in Git.
+# Build the app icon from the tracked PNG.
 if [[ -f macos/assets/veyterm.png ]]; then
 iconset="$PWD/target/macos/Veyterm.iconset"
 mkdir -p "$iconset"
