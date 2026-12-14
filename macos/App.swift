@@ -718,7 +718,15 @@ struct MarkdownView: View {
                 case .code(let code,let language):
                     VStack(alignment:.leading,spacing:8) {
                         HStack {Text(language.isEmpty ? "Code" : language).font(.caption).foregroundStyle(.secondary);Spacer();Button {copyText(code)} label:{Image(systemName:"doc.on.doc")}.buttonStyle(.borderless).help("Copy code")}
-                        ScrollView(.horizontal) {Text(code).font(.system(size:12,design:.monospaced)).textSelection(.enabled).fixedSize(horizontal:true,vertical:false)}
+                        // Size the viewport to the entire fence, not just its first line.
+                        ScrollView(.horizontal) {
+                            Text(verbatim:code)
+                                .font(.system(size:12,design:.monospaced))
+                                .lineLimit(nil)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal:true,vertical:true)
+                        }
+                        .fixedSize(horizontal:false,vertical:true)
                     }.padding(12).background(Color(nsColor:.textBackgroundColor)).cornerRadius(8)
                 case .table(let rows): MarkdownTable(rows:rows)
                 case .tool(let s):
@@ -1645,6 +1653,24 @@ final class App: NSObject,NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,
             precondition(inline("[test](https://example.com)").runs.contains {$0.link != nil})
             print("PASS: link-only cursor rectangles, wrapped links, resize layout, Markdown links")
             NSApp.terminate(nil);return
+        }
+        if args.first == "--code-layout-test" {
+            func height(_ code:String, width:CGFloat) -> CGFloat {
+                let text = "Before\n```toml\n" + code + "\n```\nAfter"
+                let host = NSHostingView(rootView:MarkdownView(text:text).frame(width:width).fixedSize(horizontal:false,vertical:true))
+                host.frame = NSRect(x:0,y:0,width:width,height:2000)
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            }
+            for width:CGFloat in [280,850] {
+                let one = height("[auth]",width:width)
+                let two = height("[auth]\nacl = \"acl.toml\"",width:width)
+                let many = height(Array(repeating:"line",count:12).joined(separator:"\n"),width:width)
+                let long = height(String(repeating:"x",count:300)+"\nend",width:width)
+                print("width",width,"heights",one,two,many,long)
+                guard one > 0, two >= one + 10, many >= two + 100, long >= two, long <= two + 24 else { exit(1) }
+            }
+            exit(0)
         }
         if args.first == "--self-test" {testing = true;selfTest();return}
         if args.first == "--window-close-test" {
