@@ -30,6 +30,54 @@ impl Request {
     }
 }
 
+#[derive(Default)]
+struct HistoryRetry {
+    latest: Option<u64>,
+    attempts: u32,
+    scheduled: Option<(Instant, Request)>,
+}
+
+impl HistoryRetry {
+    fn poll(&mut self, requests: &mut Vec<Request>, now: Instant) {
+        if let Some(req) = requests.iter().rev().find(|r| r.method == "chat.history") {
+            *self = Self {
+                latest: Some(req.serial),
+                ..Self::default()
+            };
+        } else if self.scheduled.as_ref().is_some_and(|(due, _)| now >= *due)
+            && let Some((_, request)) = self.scheduled.take()
+        {
+            requests.push(request);
+        }
+    }
+
+    fn defer(&mut self, req: &Request, error: &Value, now: Instant) -> bool {
+        if req.method != "chat.history"
+            || error["retryable"] != true
+            || error["code"] != "UNAVAILABLE"
+        {
+            return false;
+        }
+        // A newer history request supersedes this one.
+        if self.latest != Some(req.serial) {
+            return true;
+        }
+        if self.attempts >= 5 {
+            return false;
+        }
+        let delay = error["retryAfterMs"]
+            .as_u64()
+            .unwrap_or(250)
+            .clamp(100, 30_000);
+        self.scheduled = Some((
+            now + Duration::from_millis(delay.max(250 << self.attempts)),
+            req.clone(),
+        ));
+        self.attempts += 1;
+        true
+    }
+}
+
 pub enum Update {
     Status(String),
     Sessions(Value),
@@ -209,6 +257,7 @@ pub fn start(
                     .sock
                     .set_read_timeout(Some(Duration::from_millis(100)))?;
                 let mut id = 10u64;
+                let mut history = HistoryRetry::default();
                 let mut last_ping = Instant::now();
                 let mut awaiting_pong: Option<Instant> = None;
                 let mut refresh = Instant::now() - Duration::from_secs(31);
@@ -228,6 +277,7 @@ pub fn start(
                         return Err("Gateway request acknowledgment timed out".into());
                     }
                     let mut requests: Vec<_> = commands.try_iter().collect();
+                    history.poll(&mut requests, Instant::now());
                     if refresh.elapsed() >= Duration::from_secs(30) {
                         requests.push(Request::background("sessions.list",
                         json!({"limit":200,"excludeSubagents":true,"includeDerivedTitles":true})));
@@ -266,6 +316,9 @@ pub fn start(
                                 } else {
                                     v["error"].clone()
                                 };
+                                if !ok && history.defer(&request, &payload, Instant::now()) {
+                                    continue;
+                                }
                                 let update = if ok && request.method == "sessions.list" {
                                     Update::Sessions(payload)
                                 } else if ok && request.method == "usage.status" {
@@ -407,5 +460,40 @@ mod authority_tests {
         );
         assert_eq!(endpoint_authority("wss://host.test"), "host.test:443");
         assert_eq!(endpoint_authority("ws://[::1]:18789"), "[::1]:18789");
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn history_only_bounded_and_superseded() {
+        let now = Instant::now();
+        let err = json!({"code":"UNAVAILABLE","retryable":true,"retryAfterMs":250});
+        let mut r = HistoryRetry::default();
+        let mut req = Request::background("chat.history", json!({"sessionKey":"a"}));
+        req.serial = 7;
+        r.poll(&mut vec![req.clone()], now);
+        assert!(!r.defer(&Request::background("chat.send", Value::Null), &err, now));
+        assert!(!r.defer(&req, &json!({"code":"UNAVAILABLE"}), now));
+        for n in 0..5 {
+            assert!(r.defer(&req, &err, now));
+            let mut out = vec![];
+            let due = now + Duration::from_millis(250 << n);
+            r.poll(&mut out, due - Duration::from_millis(1));
+            assert!(out.is_empty());
+            r.poll(&mut out, due);
+            assert_eq!(out[0].serial, 7);
+            assert_eq!(out[0].params, req.params);
+        }
+        assert!(!r.defer(&req, &err, now));
+        req.serial = 8;
+        r.poll(&mut vec![req.clone()], now);
+        assert!(r.defer(&req, &err, now));
+        req.serial = 9;
+        let mut out = vec![req];
+        r.poll(&mut out, now + Duration::from_secs(1));
+        assert_eq!(out.len(), 1);
+        assert!(r.scheduled.is_none());
     }
 }

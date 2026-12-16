@@ -304,10 +304,6 @@ impl App {
             self.scroll = 0;
             self.follow = true;
             self.notice.clear();
-            self.request(
-                "chat.history",
-                serde_json::json!({"sessionKey":self.sessions[id].key,"limit":100}),
-            );
         } else {
             self.request(
                 "sessions.create",
